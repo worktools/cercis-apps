@@ -1,0 +1,2000 @@
+//! Single-process Control Plane API + Wildcard Subdomain Data-Plane Gateway
+//! + Background CoW Preview GC for `cercis-apps`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::{
+    Engine as _, engine::general_purpose::STANDARD as BASE64_STD,
+    engine::general_purpose::URL_SAFE_NO_PAD,
+};
+use cercis_core::{
+    AppMemberRole, AppRecord, AppRuntimeLogEntry, ApprovalStatus, CercisError, CliDeviceAuthStatus,
+    CliDeviceSessionRecord, HostRoute, Result, RevisionDbMode, RevisionRecord, RevisionStatus,
+    SecretSealer, UserRecord, UserRole, classify_host, generate_api_token,
+    generate_cli_device_codes, hash_password, now_ms, verify_password,
+};
+use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
+use cercis_storage::{
+    BlobStore, LocalFsBlobStore, PlatformMetaStore, UnionIdClient, guess_content_type,
+};
+use serde::{Deserialize, Serialize};
+
+const SESSION_COOKIE_NAME: &str = "cercis_session";
+const MAX_DEPLOY_BODY_BYTES: usize = 96 * 1024 * 1024;
+const CLI_DEVICE_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// Configuration required to boot a [`ServerState`].
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub base_domain: String,
+    pub public_scheme: String,
+    pub public_port: Option<u16>,
+    pub data_dir: PathBuf,
+    pub web_dist_dir: Option<PathBuf>,
+    pub master_secret: String,
+    pub allow_open_registration: bool,
+    pub unionid_url: String,
+    pub unionid_admin_token: String,
+    pub unionid_seed_db: String,
+    pub unionid_seed_token: String,
+    pub gc_interval: Duration,
+}
+
+pub struct ServerState {
+    pub config: ServerConfig,
+    pub sealer: SecretSealer,
+    pub meta: PlatformMetaStore,
+    pub blobs: Arc<LocalFsBlobStore>,
+    pub unionid: UnionIdClient,
+    pub runtime: WasiHttpPool,
+}
+
+impl ServerState {
+    pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
+        fs::create_dir_all(&config.data_dir).map_err(|e| {
+            CercisError::internal(format!(
+                "create data_dir '{}': {e}",
+                config.data_dir.display()
+            ))
+        })?;
+        let sealer = SecretSealer::from_master_secret(&config.master_secret)?;
+        let meta = PlatformMetaStore::open(config.data_dir.join("meta/platform_meta.redb"))?;
+        let blobs = Arc::new(LocalFsBlobStore::new(config.data_dir.join("blobs"))?);
+        let unionid = UnionIdClient::new(
+            &config.unionid_url,
+            &config.unionid_admin_token,
+            &config.unionid_seed_db,
+            &config.unionid_seed_token,
+        )?;
+        let runtime = WasiHttpPool::new(cercis_runtime::RuntimeConfig::with_defaults(
+            config.data_dir.join("cwasm"),
+            &config.unionid_url,
+        ))?;
+
+        Ok(Arc::new(Self {
+            config,
+            sealer,
+            meta,
+            blobs,
+            unionid,
+            runtime,
+        }))
+    }
+
+    pub fn format_host_url(&self, subdomain_prefix: Option<&str>) -> String {
+        let host = match subdomain_prefix {
+            Some(prefix) => format!("{prefix}.{}", self.config.base_domain),
+            None => self.config.base_domain.clone(),
+        };
+        match self.config.public_port {
+            Some(port) if port != 80 && port != 443 => {
+                format!("{}://{host}:{port}", self.config.public_scheme)
+            }
+            _ => format!("{}://{host}", self.config.public_scheme),
+        }
+    }
+
+    /// Run one pass of expired preview revision GC + Wasmtime Scale-to-0 idle eviction.
+    pub async fn run_gc_pass(&self) -> Result<usize> {
+        let _ = self.runtime.evict_idle();
+        let expired = self.meta.find_expired_revisions(now_ms())?;
+        let mut cleaned = 0_usize;
+        for mut rev in expired {
+            if rev.db_mode == RevisionDbMode::ForkedPreview {
+                let _ = self.unionid.delete_db(&rev.db_name).await;
+            }
+            rev.status = RevisionStatus::Expired;
+            rev.db_token_enc.clear();
+            self.meta.update_revision(&rev)?;
+            cleaned += 1;
+        }
+        if cleaned > 0 {
+            let (live_fe, live_wasm) = self.meta.live_blob_digests()?;
+            let _ = self.blobs.gc_unreferenced(&live_fe, &live_wasm);
+        }
+        Ok(cleaned)
+    }
+
+    pub fn spawn_gc_worker(
+        self: &Arc<Self>,
+        shutdown: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = Arc::clone(self);
+        let tick = self.config.gc_interval.max(Duration::from_millis(200));
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::Acquire) {
+                tokio::time::sleep(tick).await;
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = state.run_gc_pass().await;
+            }
+        })
+    }
+}
+
+/// Build the unified single-port HTTP router serving both `apps.<domain>` (control plane + console)
+/// and `*.apps.<domain>` / `r<seq>--<slug>.apps.<domain>` (application revisions).
+pub fn build_router(state: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/auth/register", post(api_register))
+        .route("/api/v1/auth/login", post(api_login))
+        .route("/api/v1/auth/logout", post(api_logout))
+        .route("/api/v1/auth/me", get(api_me))
+        .route("/api/v1/auth/cli-device/start", post(api_cli_device_start))
+        .route(
+            "/api/v1/auth/cli-device/{user_code}",
+            get(api_cli_device_info),
+        )
+        .route(
+            "/api/v1/auth/cli-device/approve",
+            post(api_cli_device_approve),
+        )
+        .route("/api/v1/auth/cli-device/poll", post(api_cli_device_poll))
+        .route(
+            "/api/v1/tokens",
+            get(api_list_tokens).post(api_create_token),
+        )
+        .route("/api/v1/tokens/{id}", delete(api_delete_token))
+        .route("/api/v1/apps", get(api_list_apps).post(api_create_app))
+        .route(
+            "/api/v1/apps/{slug}",
+            get(api_get_app).patch(api_patch_app).delete(api_delete_app),
+        )
+        .route(
+            "/api/v1/apps/{slug}/members",
+            get(api_list_members).post(api_add_member),
+        )
+        .route(
+            "/api/v1/apps/{slug}/env",
+            get(api_get_app_env).put(api_put_app_env),
+        )
+        .route(
+            "/api/v1/apps/{slug}/revisions",
+            get(api_list_revisions).post(api_deploy_revision),
+        )
+        .route(
+            "/api/v1/apps/{slug}/revisions/{seq}",
+            get(api_get_revision).delete(api_delete_revision),
+        )
+        .route(
+            "/api/v1/apps/{slug}/revisions/{seq}/pin",
+            post(api_pin_revision),
+        )
+        .route("/api/v1/apps/{slug}/promote", post(api_promote_app))
+        .route("/api/v1/apps/{slug}/rollback", post(api_rollback_app))
+        .route("/api/v1/apps/{slug}/logs", get(api_app_logs))
+        .route("/api/v1/approvals", get(api_list_approvals))
+        .route("/api/v1/approvals/{id}/decide", post(api_decide_approval))
+        .route("/api/v1/audit-logs", get(api_list_audit_logs))
+        .fallback(control_plane_ui_fallback)
+        .layer(DefaultBodyLimit::max(MAX_DEPLOY_BODY_BYTES))
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(
+            state,
+            host_dispatch_middleware,
+        ))
+}
+
+async fn control_plane_ui_fallback(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+) -> Response {
+    if req.uri().path().starts_with("/api/") {
+        return error_response(CercisError::not_found(format!(
+            "unknown control-plane endpoint '{}'",
+            req.uri().path()
+        )));
+    }
+    serve_console_ui(&state, req.uri().path()).await
+}
+
+async fn host_dispatch_middleware(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let raw_host = req
+        .headers()
+        .get("x-cercis-host")
+        .or_else(|| req.headers().get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+
+    let route = match classify_host(&raw_host, &state.config.base_domain) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+
+    match route {
+        HostRoute::ControlPlane => next.run(req).await,
+        HostRoute::ActiveApp { slug } => {
+            serve_tenant_request(&state, &slug, None, &raw_host, req).await
+        }
+        HostRoute::RevisionPreview { slug, revision_seq } => {
+            serve_tenant_request(&state, &slug, Some(revision_seq), &raw_host, req).await
+        }
+    }
+}
+
+fn error_response(err: CercisError) -> Response {
+    let status = match err.code.as_str() {
+        "E_BAD_REQUEST" => StatusCode::BAD_REQUEST,
+        "E_UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
+        "E_FORBIDDEN" => StatusCode::FORBIDDEN,
+        "E_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "E_CONFLICT" => StatusCode::CONFLICT,
+        "E_GONE" => StatusCode::GONE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+        })),
+    )
+        .into_response()
+}
+
+type ApiResult<T> = std::result::Result<T, CercisError>;
+
+fn into_api_resp<T: Serialize>(res: ApiResult<T>, code: StatusCode) -> Response {
+    match res {
+        Ok(val) => (code, Json(val)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+fn authenticate_user(state: &ServerState, headers: &HeaderMap) -> Result<UserRecord> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(raw_tok) = auth_val
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_val.strip_prefix("bearer "))
+    {
+        let trimmed = raw_tok.trim();
+        let hmac = state.sealer.hash_api_token(trimmed);
+        if let Some(user) = state.meta.resolve_api_token(&hmac)?
+            && !user.disabled
+        {
+            return Ok(user);
+        }
+        if let Some(user) = state.meta.resolve_web_session(&hmac)?
+            && !user.disabled
+        {
+            return Ok(user);
+        }
+    }
+
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == SESSION_COOKIE_NAME
+            {
+                let hmac = state.sealer.hash_api_token(v.trim());
+                if let Some(user) = state.meta.resolve_web_session(&hmac)?
+                    && !user.disabled
+                {
+                    return Ok(user);
+                }
+            }
+        }
+    }
+
+    Err(CercisError::unauthorized(
+        "authentication required (run `cercis login` or sign in via web console)",
+    ))
+}
+
+fn issue_web_session(state: &ServerState, user_id: u64) -> Result<(String, String)> {
+    let mut raw = [0_u8; 32];
+    getrandom::fill(&mut raw)
+        .map_err(|e| CercisError::internal(format!("generate session secret: {e}")))?;
+    let token = format!("cercis_sess_{}", URL_SAFE_NO_PAD.encode(raw));
+    let hmac = state.sealer.hash_api_token(&token);
+    state.meta.put_web_session(&hmac, user_id)?;
+    let secure_flag = if state.config.public_scheme == "https" {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{secure_flag}"
+    );
+    Ok((token, cookie))
+}
+
+// --- Control Plane Handlers ---
+
+fn serialize_user_view(user: &UserRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "role": user.role,
+        "disabled": user.disabled,
+        "created_at_ms": user.created_at_ms,
+    })
+}
+
+fn serialize_token_view(tok: &cercis_core::ApiTokenRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": tok.id,
+        "user_id": tok.user_id,
+        "name": tok.name,
+        "token_prefix": tok.token_prefix,
+        "expires_at_ms": tok.expires_at_ms,
+        "created_at_ms": tok.created_at_ms,
+    })
+}
+
+async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user_count = state.meta.user_count()?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "service": "cercis-apps",
+            "version": env!("CARGO_PKG_VERSION"),
+            "base_domain": state.config.base_domain,
+            "loaded_wasm_components": state.runtime.loaded_count(),
+            "user_count": user_count,
+            "bootstrap_needed": user_count == 0,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    username: String,
+    email: String,
+    password: String,
+}
+
+async fn api_register(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let existing_count = state.meta.user_count()?;
+        if existing_count > 0 && !state.config.allow_open_registration {
+            let caller = authenticate_user(&state, &headers)?;
+            if caller.role != UserRole::Admin {
+                return Err(CercisError::forbidden(
+                    "self-registration is disabled; ask a platform Admin to create your account",
+                ));
+            }
+        }
+        let phc = hash_password(&req.password)?;
+        let user = state.meta.create_user(&req.username, &req.email, phc)?;
+        let (session_token, cookie) = issue_web_session(&state, user.id)?;
+        state
+            .meta
+            .append_audit_log(user.id, None, "user.register", &user.username, "")?;
+        Ok((user, session_token, cookie))
+    })();
+
+    match res {
+        Ok((user, session_token, cookie)) => (
+            StatusCode::CREATED,
+            [(header::SET_COOKIE, cookie)],
+            Json(serde_json::json!({
+                "ok": true,
+                "user": serialize_user_view(&user),
+                "session_token": session_token,
+            })),
+        )
+            .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn api_login(State(state): State<Arc<ServerState>>, Json(req): Json<LoginReq>) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = state
+            .meta
+            .get_user_by_username(&req.username)?
+            .ok_or_else(|| CercisError::unauthorized("invalid username or password"))?;
+        if user.disabled || !verify_password(&req.password, &user.password_hash) {
+            return Err(CercisError::unauthorized("invalid username or password"));
+        }
+        let (session_token, cookie) = issue_web_session(&state, user.id)?;
+        Ok((user, session_token, cookie))
+    })();
+
+    match res {
+        Ok((user, session_token, cookie)) => (
+            StatusCode::OK,
+            [(header::SET_COOKIE, cookie)],
+            Json(serde_json::json!({
+                "ok": true,
+                "user": serialize_user_view(&user),
+                "session_token": session_token,
+            })),
+        )
+            .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn api_logout(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == SESSION_COOKIE_NAME
+            {
+                let hmac = state.sealer.hash_api_token(v.trim());
+                let _ = state.meta.delete_web_session(&hmac);
+            }
+        }
+    }
+    let clear_cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear_cookie)],
+        Json(serde_json::json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+async fn api_me(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let bootstrap_needed = state.meta.user_count().unwrap_or(0) == 0;
+    match authenticate_user(&state, &headers) {
+        Ok(user) => Json(serde_json::json!({
+            "ok": true,
+            "authenticated": true,
+            "bootstrap_needed": bootstrap_needed,
+            "user": serialize_user_view(&user),
+        }))
+        .into_response(),
+        Err(_) => Json(serde_json::json!({
+            "ok": true,
+            "authenticated": false,
+            "bootstrap_needed": bootstrap_needed,
+            "user": null,
+        }))
+        .into_response(),
+    }
+}
+
+// --- Browser-Triggered CLI Device Authorization (`cercis login`) ---
+
+#[derive(Deserialize)]
+struct CliDeviceStartReq {
+    #[serde(default)]
+    client_label: String,
+    #[serde(default)]
+    callback_url: Option<String>,
+}
+
+async fn api_cli_device_start(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<CliDeviceStartReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        if let Some(cb) = &req.callback_url
+            && !cb.starts_with("http://127.0.0.1:")
+            && !cb.starts_with("http://localhost:")
+        {
+            return Err(CercisError::bad_request(
+                "CLI callback_url must be a loopback http://127.0.0.1:<port> URL",
+            ));
+        }
+        let (device_code, user_code) = generate_cli_device_codes()?;
+        let label = if req.client_label.trim().is_empty() {
+            "cercis-cli".to_owned()
+        } else {
+            req.client_label.trim().chars().take(64).collect()
+        };
+        let now = now_ms();
+        let expires_at_ms = now + CLI_DEVICE_TTL_MS;
+        let session = CliDeviceSessionRecord {
+            device_code: device_code.clone(),
+            user_code: user_code.clone(),
+            client_label: label.clone(),
+            callback_url: req.callback_url.clone(),
+            status: CliDeviceAuthStatus::Pending,
+            approved_user_id: None,
+            approved_username: None,
+            issued_token_enc: None,
+            created_at_ms: now,
+            expires_at_ms,
+        };
+        state.meta.save_cli_device_session(&session)?;
+        let authorize_url = format!(
+            "{}/#/cli-auth?code={user_code}",
+            state.format_host_url(None)
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "device_code": device_code,
+            "user_code": user_code,
+            "client_label": label,
+            "authorize_url": authorize_url,
+            "expires_at_ms": expires_at_ms,
+        }))
+    })();
+    into_api_resp(res, StatusCode::CREATED)
+}
+
+async fn api_cli_device_info(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(user_code): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let rec = state
+            .meta
+            .get_cli_device_by_user_code(&user_code)?
+            .ok_or_else(|| CercisError::not_found("CLI authorization code not found"))?;
+        let expired = rec.expires_at_ms <= now_ms();
+        Ok(serde_json::json!({
+            "ok": true,
+            "user_code": rec.user_code,
+            "client_label": rec.client_label,
+            "status": if expired && rec.status == CliDeviceAuthStatus::Pending {
+                CliDeviceAuthStatus::Expired
+            } else {
+                rec.status
+            },
+            "approved_username": rec.approved_username,
+            "expires_at_ms": rec.expires_at_ms,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct CliDeviceApproveReq {
+    user_code: String,
+}
+
+async fn api_cli_device_approve(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<CliDeviceApproveReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let pending = state
+            .meta
+            .get_cli_device_by_user_code(&req.user_code)?
+            .ok_or_else(|| CercisError::not_found("CLI authorization code not found"))?;
+        let (raw_pat, prefix) = generate_api_token()?;
+        let hmac = state.sealer.hash_api_token(&raw_pat);
+        let token_name = format!("cli:{}", pending.client_label);
+        state
+            .meta
+            .create_api_token(user.id, &token_name, prefix, hmac, None)?;
+        let sealed_pat = state.sealer.seal(&raw_pat)?;
+        let approved = state.meta.approve_cli_device_session(
+            &req.user_code,
+            user.id,
+            &user.username,
+            sealed_pat,
+        )?;
+        state.meta.append_audit_log(
+            user.id,
+            None,
+            "cli.device_approve",
+            &approved.user_code,
+            &approved.client_label,
+        )?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "user_code": approved.user_code,
+            "client_label": approved.client_label,
+            "approved_username": user.username,
+            "callback_url": approved.callback_url,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct CliDevicePollReq {
+    device_code: String,
+}
+
+async fn api_cli_device_poll(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<CliDevicePollReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let rec = state
+            .meta
+            .consume_cli_device_session(&req.device_code)?
+            .ok_or_else(|| CercisError::not_found("unknown device_code"))?;
+        match rec.status {
+            CliDeviceAuthStatus::Pending => Ok(serde_json::json!({
+                "ok": true,
+                "status": "pending",
+            })),
+            CliDeviceAuthStatus::Approved => {
+                let sealed = rec
+                    .issued_token_enc
+                    .ok_or_else(|| CercisError::internal("missing sealed CLI token"))?;
+                let raw_token = state.sealer.open(&sealed)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "status": "approved",
+                    "token": raw_token,
+                    "username": rec.approved_username,
+                }))
+            }
+            CliDeviceAuthStatus::Expired => Err(CercisError::bad_request("CLI login code expired")),
+            CliDeviceAuthStatus::Consumed => Err(CercisError::conflict(
+                "CLI login code was already exchanged",
+            )),
+        }
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+// --- Personal Access Tokens ---
+
+async fn api_list_tokens(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let tokens: Vec<_> = state
+            .meta
+            .list_api_tokens_for_user(user.id)?
+            .iter()
+            .map(serialize_token_view)
+            .collect();
+        Ok(serde_json::json!({ "ok": true, "tokens": tokens }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct CreateTokenReq {
+    name: String,
+    #[serde(default)]
+    ttl_days: Option<i64>,
+}
+
+async fn api_create_token(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (raw_token, prefix) = generate_api_token()?;
+        let hmac = state.sealer.hash_api_token(&raw_token);
+        let expires_at_ms = req
+            .ttl_days
+            .filter(|d| *d > 0)
+            .map(|days| now_ms() + days * 86_400_000);
+        let record =
+            state
+                .meta
+                .create_api_token(user.id, &req.name, prefix, hmac, expires_at_ms)?;
+        state
+            .meta
+            .append_audit_log(user.id, None, "token.create", &record.name, "")?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "token": raw_token,
+            "record": serialize_token_view(&record),
+        }))
+    })();
+    into_api_resp(res, StatusCode::CREATED)
+}
+
+async fn api_delete_token(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let removed = state
+            .meta
+            .delete_api_token(user.id, id, user.role == UserRole::Admin)?;
+        Ok(serde_json::json!({ "ok": true, "removed": removed }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+// --- Apps, Members & Env ---
+
+fn serialize_app_view(state: &ServerState, app: &AppRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": app.id,
+        "slug": app.slug,
+        "name": app.name,
+        "owner_id": app.owner_id,
+        "active_revision_seq": app.active_revision_seq,
+        "active_url": state.format_host_url(Some(&app.slug)),
+        "prod_db_name": app.prod_db_name,
+        "api_prefix": app.api_prefix,
+        "allowed_egress_origins": app.allowed_egress_origins,
+        "env_keys": app.env_vars_enc.keys().cloned().collect::<Vec<_>>(),
+        "require_approval": app.require_approval,
+        "created_at_ms": app.created_at_ms,
+        "updated_at_ms": app.updated_at_ms,
+    })
+}
+
+fn serialize_revision_view(state: &ServerState, rev: &RevisionRecord) -> serde_json::Value {
+    let preview_prefix = format!("r{}--{}", rev.seq, rev.app_slug);
+    serde_json::json!({
+        "id": rev.id,
+        "app_id": rev.app_id,
+        "app_slug": rev.app_slug,
+        "seq": rev.seq,
+        "status": rev.status,
+        "summary": rev.summary,
+        "frontend_sha256": rev.frontend_sha256,
+        "wasm_sha256": rev.wasm_sha256,
+        "has_migration": rev.migration_source.is_some(),
+        "db_mode": rev.db_mode,
+        "db_name": rev.db_name,
+        "clone_mode": rev.clone_mode,
+        "pinned": rev.pinned,
+        "expires_at_ms": rev.expires_at_ms,
+        "preview_url": state.format_host_url(Some(&preview_prefix)),
+        "created_by": rev.created_by,
+        "created_at_ms": rev.created_at_ms,
+    })
+}
+
+async fn api_list_apps(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let apps = state.meta.list_apps_for_user(&user)?;
+        let views: Vec<_> = apps.iter().map(|a| serialize_app_view(&state, a)).collect();
+        Ok(serde_json::json!({ "ok": true, "apps": views }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct CreateAppReq {
+    slug: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    api_prefix: Option<String>,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+async fn api_create_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAppReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    if let Err(e) = cercis_core::validate_app_slug(&req.slug) {
+        return error_response(e);
+    }
+    if let Ok(Some(_)) = state.meta.get_app_by_slug(&req.slug) {
+        return error_response(CercisError::conflict(format!(
+            "app '{}' already exists",
+            req.slug
+        )));
+    }
+
+    let prod_db_name = format!("app_{}_prod", req.slug.replace('-', "_"));
+    let forked = match state.unionid.fork_from_seed(&prod_db_name).await {
+        Ok(f) => f,
+        Err(e) => return error_response(e),
+    };
+    let sealed_tok = match state.sealer.seal(&forked.token) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+
+    let created = state.meta.create_app(cercis_storage::NewAppInput {
+        slug: &req.slug,
+        name: &req.name,
+        owner: &user,
+        prod_db_name: prod_db_name.clone(),
+        prod_db_token_enc: sealed_tok,
+        api_prefix: req.api_prefix.unwrap_or_else(|| "/api/".to_owned()),
+        require_approval: req.require_approval,
+    });
+    match created {
+        Ok(app) => {
+            let _ = state.meta.append_audit_log(
+                user.id,
+                Some(&app.slug),
+                "app.create",
+                &app.slug,
+                format!("prod_db={prod_db_name} clone_mode={}", forked.clone_mode),
+            );
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "app": serialize_app_view(&state, &app),
+                    "db_clone_mode": forked.clone_mode,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let _ = state.unionid.delete_db(&prod_db_name).await;
+            error_response(err)
+        }
+    }
+}
+
+fn require_app_role(
+    state: &ServerState,
+    slug: &str,
+    user: &UserRecord,
+) -> Result<(AppRecord, AppMemberRole)> {
+    let app = state
+        .meta
+        .get_app_by_slug(slug)?
+        .ok_or_else(|| CercisError::not_found(format!("app '{slug}' not found")))?;
+    let role = state
+        .meta
+        .get_member_role(app.id, user)?
+        .ok_or_else(|| CercisError::forbidden(format!("no access to app '{slug}'")))?;
+    Ok((app, role))
+}
+
+async fn api_get_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, role) = require_app_role(&state, &slug, &user)?;
+        let revisions: Vec<_> = state
+            .meta
+            .list_revisions(app.id)?
+            .iter()
+            .map(|r| serialize_revision_view(&state, r))
+            .collect();
+        Ok(serde_json::json!({
+            "ok": true,
+            "app": serialize_app_view(&state, &app),
+            "my_role": role,
+            "revisions": revisions,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct PatchAppReq {
+    name: Option<String>,
+    api_prefix: Option<String>,
+    require_approval: Option<bool>,
+}
+
+async fn api_patch_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<PatchAppReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (mut app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_manage_members() {
+            return Err(CercisError::forbidden(
+                "only app Owner or Admin can update app settings",
+            ));
+        }
+        if let Some(name) = req.name {
+            app.name = name;
+        }
+        if let Some(prefix) = req.api_prefix {
+            app.api_prefix = prefix;
+        }
+        if let Some(req_app) = req.require_approval {
+            app.require_approval = req_app;
+        }
+        let updated = state.meta.update_app(app)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "app": serialize_app_view(&state, &updated),
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_delete_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_manage_members() {
+        return error_response(CercisError::forbidden(
+            "only app Owner or Admin can delete an app",
+        ));
+    }
+
+    let revs = match state.meta.delete_app_metadata(app.id) {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
+    };
+    for rev in &revs {
+        if rev.db_mode == RevisionDbMode::ForkedPreview {
+            let _ = state.unionid.delete_db(&rev.db_name).await;
+        }
+    }
+    let _ = state.unionid.delete_db(&app.prod_db_name).await;
+    let _ = state
+        .meta
+        .append_audit_log(user.id, Some(&slug), "app.delete", &slug, "");
+    Json(serde_json::json!({ "ok": true, "deleted": slug })).into_response()
+}
+
+async fn api_list_members(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, _) = require_app_role(&state, &slug, &user)?;
+        let members = state.meta.list_app_members(app.id)?;
+        Ok(serde_json::json!({ "ok": true, "members": members }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct AddMemberReq {
+    username: String,
+    role: AppMemberRole,
+}
+
+async fn api_add_member(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<AddMemberReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_manage_members() {
+            return Err(CercisError::forbidden(
+                "only app Owner or Admin can manage members",
+            ));
+        }
+        let target = state
+            .meta
+            .get_user_by_username(&req.username)?
+            .ok_or_else(|| CercisError::not_found(format!("user '{}' not found", req.username)))?;
+        let member = state.meta.upsert_app_member(app.id, &target, req.role)?;
+        state.meta.append_audit_log(
+            user.id,
+            Some(&slug),
+            "app.member_upsert",
+            &target.username,
+            format!("{:?}", req.role),
+        )?;
+        Ok(serde_json::json!({ "ok": true, "member": member }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_get_app_env(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, _) = require_app_role(&state, &slug, &user)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "env_keys": app.env_vars_enc.keys().cloned().collect::<Vec<_>>(),
+            "allowed_egress_origins": app.allowed_egress_origins,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct PutAppEnvReq {
+    #[serde(default)]
+    set: BTreeMap<String, String>,
+    #[serde(default)]
+    unset: Vec<String>,
+    #[serde(default)]
+    allowed_egress_origins: Option<Vec<String>>,
+}
+
+async fn api_put_app_env(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<PutAppEnvReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (mut app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_deploy() {
+            return Err(CercisError::forbidden("Maintainer or Owner role required"));
+        }
+        for k in &req.unset {
+            app.env_vars_enc.remove(k);
+        }
+        for (k, v) in &req.set {
+            let key = k.trim();
+            if key.is_empty() || key.starts_with("CERCIS_") || key.starts_with("UNIONID_") {
+                return Err(CercisError::bad_request(format!(
+                    "reserved or invalid env variable name '{key}'"
+                )));
+            }
+            app.env_vars_enc
+                .insert(key.to_owned(), state.sealer.seal(v)?);
+        }
+        if let Some(origins) = req.allowed_egress_origins {
+            let mut normalized = Vec::with_capacity(origins.len());
+            for o in origins {
+                normalized.push(cercis_runtime::normalize_origin(&o)?);
+            }
+            app.allowed_egress_origins = normalized;
+        }
+        let updated = state.meta.update_app(app)?;
+        state
+            .meta
+            .append_audit_log(user.id, Some(&slug), "app.env_update", &slug, "")?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "env_keys": updated.env_vars_enc.keys().cloned().collect::<Vec<_>>(),
+            "allowed_egress_origins": updated.allowed_egress_origins,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+// --- Snapshot Revisions, CoW Fork, Promote & Rollback ---
+
+async fn api_list_revisions(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, _) = require_app_role(&state, &slug, &user)?;
+        let revs: Vec<_> = state
+            .meta
+            .list_revisions(app.id)?
+            .iter()
+            .map(|r| serialize_revision_view(&state, r))
+            .collect();
+        Ok(serde_json::json!({ "ok": true, "revisions": revs }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_get_revision(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath((slug, seq)): AxumPath<(String, u64)>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, _) = require_app_role(&state, &slug, &user)?;
+        let rev = state
+            .meta
+            .get_revision(app.id, seq)?
+            .ok_or_else(|| CercisError::not_found(format!("revision r{seq} not found")))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "revision": serialize_revision_view(&state, &rev),
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+pub struct DeployRevisionRequest {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub frontend_tar_gz_b64: Option<String>,
+    #[serde(default)]
+    pub index_html: Option<String>,
+    #[serde(default)]
+    pub wasm_b64: Option<String>,
+    #[serde(default)]
+    pub migration_source: Option<String>,
+    #[serde(default = "default_true")]
+    pub inherit_previous: bool,
+    #[serde(default)]
+    pub promote: bool,
+    #[serde(default = "default_preview_ttl_hours")]
+    pub ttl_hours: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_preview_ttl_hours() -> u64 {
+    72
+}
+
+async fn api_deploy_revision(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<DeployRevisionRequest>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden(
+            "Maintainer or Owner role required to deploy revisions",
+        ));
+    }
+
+    let previous_base = app
+        .active_revision_seq
+        .and_then(|seq| state.meta.get_revision(app.id, seq).ok().flatten())
+        .or_else(|| state.meta.list_revisions(app.id).ok()?.into_iter().next());
+
+    // 1. Ingest or inherit frontend bundle.
+    let frontend_sha256 = if let Some(b64) = &req.frontend_tar_gz_b64 {
+        let bytes = match BASE64_STD.decode(b64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                return error_response(CercisError::bad_request(format!(
+                    "invalid frontend_tar_gz_b64: {e}"
+                )));
+            }
+        };
+        match state.blobs.put_frontend_tar_gz(&bytes) {
+            Ok(d) => Some(d),
+            Err(e) => return error_response(e),
+        }
+    } else if let Some(html) = &req.index_html {
+        match state.blobs.put_single_html(html.as_bytes()) {
+            Ok(d) => Some(d),
+            Err(e) => return error_response(e),
+        }
+    } else if req.inherit_previous {
+        previous_base
+            .as_ref()
+            .and_then(|r| r.frontend_sha256.clone())
+    } else {
+        None
+    };
+
+    // 2. Ingest, validate & AOT-precompile WASI 0.2 HTTP component (or inherit).
+    let wasm_sha256 = if let Some(b64) = &req.wasm_b64 {
+        let bytes = match BASE64_STD.decode(b64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                return error_response(CercisError::bad_request(format!("invalid wasm_b64: {e}")));
+            }
+        };
+        let digest = match state.blobs.put_wasm(&bytes) {
+            Ok(d) => d,
+            Err(e) => return error_response(e),
+        };
+        if let Err(e) = state.runtime.precompile_and_validate(&digest, &bytes) {
+            return error_response(e);
+        }
+        Some(digest)
+    } else if req.inherit_previous {
+        previous_base.as_ref().and_then(|r| r.wasm_sha256.clone())
+    } else {
+        None
+    };
+
+    if frontend_sha256.is_none() && wasm_sha256.is_none() {
+        return error_response(CercisError::bad_request(
+            "revision must provide at least a frontend bundle or a WASI HTTP backend component",
+        ));
+    }
+
+    let seq = match state.meta.allocate_revision_seq(app.id) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+
+    // 3. Fork an isolated CoW preview database from `app.prod_db_name` via unionid v0.16.0.
+    let preview_db_name = format!("app_{}_r{seq}", app.slug.replace('-', "_"));
+    let forked = match state
+        .unionid
+        .fork_db(&app.prod_db_name, &preview_db_name, None, false)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => return error_response(e),
+    };
+
+    let migration_clean = req
+        .migration_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 4. Validate migration script safely on the isolated CoW preview branch first!
+    if let Some(script) = &migration_clean
+        && let Err(err) = state
+            .unionid
+            .execute_query(
+                &forked.token,
+                &format!("cercis-preview-mig-{}-{seq}", app.slug),
+                script,
+            )
+            .await
+    {
+        let _ = state.unionid.delete_db(&preview_db_name).await;
+        return error_response(err);
+    }
+
+    let sealed_preview_tok = match state.sealer.seal(&forked.token) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = state.unionid.delete_db(&preview_db_name).await;
+            return error_response(e);
+        }
+    };
+
+    let now = now_ms();
+    let expires_at_ms = (req.ttl_hours > 0).then(|| now + (req.ttl_hours as i64) * 3_600_000);
+    let rev = RevisionRecord {
+        id: 0,
+        app_id: app.id,
+        app_slug: app.slug.clone(),
+        seq,
+        status: RevisionStatus::Ready,
+        summary: if req.summary.trim().is_empty() {
+            format!("Snapshot r{seq}")
+        } else {
+            req.summary.trim().to_owned()
+        },
+        frontend_sha256,
+        wasm_sha256,
+        migration_source: migration_clean,
+        db_mode: RevisionDbMode::ForkedPreview,
+        db_name: preview_db_name.clone(),
+        db_token_enc: sealed_preview_tok,
+        clone_mode: forked.clone_mode.clone(),
+        pinned: false,
+        expires_at_ms,
+        created_by: user.id,
+        created_at_ms: now,
+    };
+
+    let saved_rev = match state.meta.insert_revision(rev) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = state.unionid.delete_db(&preview_db_name).await;
+            return error_response(e);
+        }
+    };
+
+    let _ = state.meta.append_audit_log(
+        user.id,
+        Some(&app.slug),
+        "revision.deploy",
+        &format!("r{seq}"),
+        format!("db={preview_db_name} clone_mode={}", forked.clone_mode),
+    );
+
+    if req.promote {
+        match execute_promote(&state, &user, &app, role, seq, "promote on deploy").await {
+            Ok(outcome) => return (StatusCode::CREATED, Json(outcome)).into_response(),
+            Err(e) => return error_response(e),
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "promoted": false,
+            "revision": serialize_revision_view(&state, &saved_rev),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct PinReq {
+    pinned: bool,
+}
+
+async fn api_pin_revision(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath((slug, seq)): AxumPath<(String, u64)>,
+    Json(req): Json<PinReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_deploy() {
+            return Err(CercisError::forbidden("Maintainer or Owner role required"));
+        }
+        let mut rev = state
+            .meta
+            .get_revision(app.id, seq)?
+            .ok_or_else(|| CercisError::not_found(format!("revision r{seq} not found")))?;
+        rev.pinned = req.pinned;
+        state.meta.update_revision(&rev)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "revision": serialize_revision_view(&state, &rev),
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_delete_revision(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath((slug, seq)): AxumPath<(String, u64)>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden("Maintainer or Owner role required"));
+    }
+    let mut rev = match state.meta.get_revision(app.id, seq) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(CercisError::not_found(format!("revision r{seq} not found")));
+        }
+        Err(e) => return error_response(e),
+    };
+    if rev.status == RevisionStatus::Active || app.active_revision_seq == Some(seq) {
+        return error_response(CercisError::conflict(
+            "cannot delete the currently active production revision",
+        ));
+    }
+    if rev.db_mode == RevisionDbMode::ForkedPreview && rev.status != RevisionStatus::Expired {
+        let _ = state.unionid.delete_db(&rev.db_name).await;
+    }
+    rev.status = RevisionStatus::Expired;
+    rev.db_token_enc.clear();
+    if let Err(e) = state.meta.update_revision(&rev) {
+        return error_response(e);
+    }
+    let _ = state.meta.append_audit_log(
+        user.id,
+        Some(&slug),
+        "revision.delete",
+        &format!("r{seq}"),
+        "",
+    );
+    Json(serde_json::json!({ "ok": true, "deleted_seq": seq })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PromoteReq {
+    revision_seq: u64,
+    #[serde(default)]
+    comment: String,
+}
+
+async fn api_promote_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<PromoteReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden("Maintainer or Owner role required"));
+    }
+    match execute_promote(&state, &user, &app, role, req.revision_seq, &req.comment).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn execute_promote(
+    state: &ServerState,
+    actor: &UserRecord,
+    app: &AppRecord,
+    role: AppMemberRole,
+    target_seq: u64,
+    comment: &str,
+) -> Result<serde_json::Value> {
+    let mut target_rev = state
+        .meta
+        .get_revision(app.id, target_seq)?
+        .ok_or_else(|| CercisError::not_found(format!("revision r{target_seq} not found")))?;
+    if target_rev.status == RevisionStatus::Expired {
+        return Err(CercisError::bad_request(format!(
+            "revision r{target_seq} has expired; deploy a new snapshot instead"
+        )));
+    }
+
+    if app.require_approval && !role.can_promote_without_approval() {
+        let approval = state
+            .meta
+            .create_approval_request(app.id, &app.slug, target_seq, actor.id, comment)?;
+        state.meta.append_audit_log(
+            actor.id,
+            Some(&app.slug),
+            "promote.request_approval",
+            &format!("r{target_seq}"),
+            comment,
+        )?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "promoted": false,
+            "approval_required": true,
+            "approval": approval,
+        }));
+    }
+
+    apply_promote_now(state, actor.id, app.clone(), &mut target_rev).await
+}
+
+async fn apply_promote_now(
+    state: &ServerState,
+    actor_id: u64,
+    mut app: AppRecord,
+    target_rev: &mut RevisionRecord,
+) -> Result<serde_json::Value> {
+    // If the revision carries a schema migration script, take a CoW safety backup of prod_db
+    // first and then execute the migration against `app.prod_db_name` (preserving prod data!).
+    if let Some(script) = &target_rev.migration_source {
+        let backup_name = format!(
+            "app_{}_pre_r{}_{}",
+            app.slug.replace('-', "_"),
+            target_rev.seq,
+            now_ms() % 100_000
+        );
+        let _ = state
+            .unionid
+            .fork_db(&app.prod_db_name, &backup_name, None, false)
+            .await?;
+        let prod_token = state.sealer.open(&app.prod_db_token_enc)?;
+        state
+            .unionid
+            .execute_query(
+                &prod_token,
+                &format!("cercis-prod-mig-{}-{}", app.slug, target_rev.seq),
+                script,
+            )
+            .await?;
+    }
+
+    if let Some(prev_seq) = app.active_revision_seq
+        && prev_seq != target_rev.seq
+        && let Some(mut prev_rev) = state.meta.get_revision(app.id, prev_seq)?
+    {
+        prev_rev.status = RevisionStatus::Archived;
+        state.meta.update_revision(&prev_rev)?;
+    }
+
+    target_rev.status = RevisionStatus::Active;
+    state.meta.update_revision(target_rev)?;
+
+    let previous_active = app.active_revision_seq;
+    app.active_revision_seq = Some(target_rev.seq);
+    let updated_app = state.meta.update_app(app)?;
+
+    state.meta.append_audit_log(
+        actor_id,
+        Some(&updated_app.slug),
+        "app.promote",
+        &format!("r{}", target_rev.seq),
+        format!("previous={previous_active:?}"),
+    )?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "promoted": true,
+        "previous_revision_seq": previous_active,
+        "active_url": state.format_host_url(Some(&updated_app.slug)),
+        "app": serialize_app_view(state, &updated_app),
+        "revision": serialize_revision_view(state, target_rev),
+    }))
+}
+
+async fn api_rollback_app(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden("Maintainer or Owner role required"));
+    }
+
+    let revs = match state.meta.list_revisions(app.id) {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
+    };
+    let Some(mut candidate) = revs
+        .into_iter()
+        .find(|r| r.status == RevisionStatus::Archived && Some(r.seq) != app.active_revision_seq)
+    else {
+        return error_response(CercisError::bad_request(
+            "no previous archived revision available for rollback",
+        ));
+    };
+
+    // Do not re-run DDL migration on rollback; restore code pointer onto prod_db.
+    candidate.migration_source = None;
+    match apply_promote_now(&state, user.id, app, &mut candidate).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    revision: Option<u64>,
+    #[serde(default = "default_logs_limit")]
+    limit: usize,
+}
+
+fn default_logs_limit() -> usize {
+    50
+}
+
+async fn api_app_logs(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let _ = require_app_role(&state, &slug, &user)?;
+        let logs = state
+            .meta
+            .list_runtime_logs(&slug, query.revision, query.limit);
+        Ok(serde_json::json!({ "ok": true, "logs": logs }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_list_approvals(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let all = state.meta.list_approvals(None)?;
+        let filtered: Vec<_> = if user.role == UserRole::Admin {
+            all
+        } else {
+            let my_apps: std::collections::BTreeSet<u64> = state
+                .meta
+                .list_apps_for_user(&user)?
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            all.into_iter()
+                .filter(|a| my_apps.contains(&a.app_id))
+                .collect()
+        };
+        Ok(serde_json::json!({ "ok": true, "approvals": filtered }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct DecideApprovalReq {
+    approve: bool,
+    #[serde(default)]
+    comment: String,
+}
+
+async fn api_decide_approval(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<DecideApprovalReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let mut approval = match state.meta.get_approval(id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return error_response(CercisError::not_found("approval request not found")),
+        Err(e) => return error_response(e),
+    };
+    if approval.status != ApprovalStatus::Pending {
+        return error_response(CercisError::conflict("approval request already decided"));
+    }
+    let (app, role) = match require_app_role(&state, &approval.app_slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_promote_without_approval() {
+        return error_response(CercisError::forbidden(
+            "only app Owner or platform Admin can approve promotions",
+        ));
+    }
+
+    approval.reviewer_id = Some(user.id);
+    approval.decided_at_ms = Some(now_ms());
+    if !req.comment.is_empty() {
+        approval.comment = req.comment;
+    }
+
+    if !req.approve {
+        approval.status = ApprovalStatus::Rejected;
+        if let Err(e) = state.meta.update_approval(&approval) {
+            return error_response(e);
+        }
+        return Json(serde_json::json!({ "ok": true, "approval": approval })).into_response();
+    }
+
+    approval.status = ApprovalStatus::Approved;
+    if let Err(e) = state.meta.update_approval(&approval) {
+        return error_response(e);
+    }
+    let mut rev = match state.meta.get_revision(app.id, approval.revision_seq) {
+        Ok(Some(r)) => r,
+        Ok(None) => return error_response(CercisError::not_found("target revision missing")),
+        Err(e) => return error_response(e),
+    };
+    match apply_promote_now(&state, user.id, app, &mut rev).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn api_list_audit_logs(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let logs = state.meta.list_audit_logs(100)?;
+        let visible: Vec<_> = if user.role == UserRole::Admin {
+            logs
+        } else {
+            logs.into_iter().filter(|l| l.actor_id == user.id).collect()
+        };
+        Ok(serde_json::json!({ "ok": true, "audit_logs": visible }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+// --- Console Static UI Serving (`web/dist`) ---
+
+async fn serve_console_ui(state: &ServerState, req_path: &str) -> Response {
+    if let Some(dist_dir) = &state.config.web_dist_dir {
+        let clean = req_path.trim_start_matches('/');
+        if !clean.contains("..") {
+            let target = if clean.is_empty() {
+                dist_dir.join("index.html")
+            } else {
+                let candidate = dist_dir.join(clean);
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    dist_dir.join("index.html")
+                }
+            };
+            if target.is_file()
+                && let Ok(bytes) = fs::read(&target)
+            {
+                let ctype = guess_content_type(&target);
+                return ([(header::CONTENT_TYPE, ctype)], bytes).into_response();
+            }
+        }
+    }
+    Html(FALLBACK_CONSOLE_HTML).into_response()
+}
+
+const FALLBACK_CONSOLE_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Cercis Apps Console</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:640px;margin:48px auto;padding:0 16px;color:#1e293b">
+  <h2>Cercis Apps Control Plane</h2>
+  <p>API 正常运行（<code>/api/v1/health</code>）。构建 <code>web/</code> Respo 控制台并传入 <code>--web-dist web/dist</code> 即可启用网页授权与 WebMCP 面板。</p>
+</body>
+</html>"#;
+
+// --- Data-Plane Wildcard Tenant Gateway ---
+
+async fn serve_tenant_request(
+    state: &ServerState,
+    slug: &str,
+    preview_seq: Option<u64>,
+    raw_host: &str,
+    req: Request,
+) -> Response {
+    let app = match state.meta.get_app_by_slug(slug) {
+        Ok(Some(app)) => app,
+        Ok(None) => {
+            return error_response(CercisError::not_found(format!(
+                "application '{slug}' does not exist"
+            )));
+        }
+        Err(e) => return error_response(e),
+    };
+
+    let is_production = preview_seq.is_none();
+    let target_seq = match preview_seq.or(app.active_revision_seq) {
+        Some(seq) => seq,
+        None => {
+            return error_response(CercisError::not_found(format!(
+                "application '{slug}' has no active production revision yet"
+            )));
+        }
+    };
+
+    let rev = match state.meta.get_revision(app.id, target_seq) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(CercisError::not_found(format!(
+                "revision r{target_seq} of '{slug}' does not exist"
+            )));
+        }
+        Err(e) => return error_response(e),
+    };
+
+    if rev.status == RevisionStatus::Expired
+        || (!is_production && rev.expires_at_ms.is_some_and(|exp| exp <= now_ms()))
+    {
+        return error_response(CercisError::new(
+            "E_GONE",
+            format!("preview revision r{target_seq} of '{slug}' has expired"),
+        ));
+    }
+
+    let method = req.method().clone();
+    let uri: Uri = req.uri().clone();
+    let path = uri.path().to_owned();
+
+    let route_to_wasi = rev.wasm_sha256.is_some()
+        && (rev.frontend_sha256.is_none() || path.starts_with(&app.api_prefix));
+
+    if route_to_wasi {
+        let wasm_sha256 = rev.wasm_sha256.clone().expect("checked is_some");
+        // Key design invariant:
+        // - Active production domain ALWAYS uses `app.prod_db_token_enc` (continuous production data).
+        // - Preview domain `r<seq>--<slug>` uses `rev.db_token_enc` (isolated CoW fork), falling back
+        //   to `prod_db_token_enc` only if the revision was explicitly created in SharedProd mode.
+        let sealed_db_tok = if is_production || rev.db_token_enc.is_empty() {
+            &app.prod_db_token_enc
+        } else {
+            &rev.db_token_enc
+        };
+        let db_token = match state.sealer.open(sealed_db_tok) {
+            Ok(t) => t,
+            Err(e) => return error_response(e),
+        };
+
+        let mut extra_env = BTreeMap::new();
+        for (k, sealed_v) in &app.env_vars_enc {
+            if let Ok(v) = state.sealer.open(sealed_v) {
+                extra_env.insert(k.clone(), v);
+            }
+        }
+
+        let headers = req.headers().clone();
+        let is_https = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+            || state.config.public_scheme == "https";
+
+        let body_bytes: Bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return error_response(CercisError::bad_request(format!(
+                    "read incoming request body: {e}"
+                )));
+            }
+        };
+
+        let blobs = Arc::clone(&state.blobs);
+        let wasm_digest_for_loader = wasm_sha256.clone();
+        let invoke_res = state
+            .runtime
+            .invoke_http(
+                WasiInvocationContext {
+                    app_slug: app.slug.clone(),
+                    revision_seq: rev.seq,
+                    is_production,
+                    wasm_sha256,
+                    db_token,
+                    allowed_egress_origins: app.allowed_egress_origins.clone(),
+                    extra_env,
+                },
+                WasiHttpInput {
+                    method: method.clone(),
+                    uri: uri.clone(),
+                    host_authority: raw_host.to_owned(),
+                    is_https,
+                    headers,
+                    body: body_bytes,
+                },
+                move || blobs.get_wasm(&wasm_digest_for_loader),
+            )
+            .await;
+
+        match invoke_res {
+            Ok(out) => {
+                state.meta.push_runtime_log(
+                    &app.slug,
+                    AppRuntimeLogEntry {
+                        timestamp_ms: now_ms(),
+                        revision_seq: rev.seq,
+                        method: method.to_string(),
+                        path,
+                        status: out.status.as_u16(),
+                        duration_ms: out.duration_ms,
+                        stderr: out.stderr,
+                    },
+                );
+                let mut builder = Response::builder().status(out.status);
+                for (name, val) in &out.headers {
+                    builder = builder.header(name, val);
+                }
+                builder = builder
+                    .header("x-cercis-app", &app.slug)
+                    .header("x-cercis-revision", format!("r{}", rev.seq));
+                return builder
+                    .body(Body::from(out.body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Err(err) => {
+                state.meta.push_runtime_log(
+                    &app.slug,
+                    AppRuntimeLogEntry {
+                        timestamp_ms: now_ms(),
+                        revision_seq: rev.seq,
+                        method: method.to_string(),
+                        path,
+                        status: 502,
+                        duration_ms: 0,
+                        stderr: err.message.clone(),
+                    },
+                );
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // Serve static frontend bundle with SPA fallback on HTML navigation requests.
+    if let Some(fe_digest) = &rev.frontend_sha256 {
+        if method != Method::GET && method != Method::HEAD {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let accepts_html = req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|a| a.contains("text/html") || a.contains("*/*"));
+        let spa_fallback = accepts_html && !path.contains('.');
+        match state
+            .blobs
+            .get_frontend_asset(fe_digest, &path, spa_fallback)
+        {
+            Ok(Some(asset)) => {
+                let cache_ctrl = if asset.immutable_cache {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                };
+                let mut resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, asset.content_type)
+                    .header(header::CACHE_CONTROL, cache_ctrl)
+                    .header("x-cercis-app", &app.slug)
+                    .header("x-cercis-revision", format!("r{}", rev.seq));
+                let body = if method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(asset.bytes)
+                };
+                let _ = &mut resp;
+                return resp
+                    .body(body)
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return error_response(e),
+        }
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Helper to strip port when inspecting HTTP authority if needed.
+pub fn parse_port_from_listen(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')?.1.parse().ok()
+}
+
+#[allow(dead_code)]
+fn _assert_header_val(_: HeaderValue) {}

@@ -1,0 +1,109 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use cercis_server::{ServerConfig, ServerState, build_router, parse_port_from_listen};
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cercis-server",
+    version,
+    about = "Single-node full-stack snapshot app platform (Static Frontend + WASI 0.2 HTTP + UnionID CoW DB)"
+)]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:7900")]
+    listen: String,
+    /// Control-plane base domain (e.g. apps.topix.im). Apps resolve at <slug>.<base-domain> and r<seq>--<slug>.<base-domain>.
+    #[arg(long, default_value = "apps.localhost")]
+    base_domain: String,
+    #[arg(long, default_value = "http")]
+    public_scheme: String,
+    #[arg(long)]
+    public_port: Option<u16>,
+    #[arg(long, default_value = "./.cercis-dev")]
+    data_dir: PathBuf,
+    #[arg(long)]
+    web_dist: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CERCIS_MASTER_KEY",
+        default_value = "cercis-dev-master-key-change-in-production"
+    )]
+    master_key: String,
+    #[arg(long, default_value_t = false)]
+    allow_open_registration: bool,
+    #[arg(long, default_value = "http://127.0.0.1:7879")]
+    unionid_url: String,
+    #[arg(long)]
+    unionid_admin_token: Option<String>,
+    #[arg(long, default_value = "CERCIS_UNIONID_ADMIN_TOKEN")]
+    unionid_admin_token_env: String,
+    #[arg(long, default_value = "_empty")]
+    unionid_seed_db: String,
+    #[arg(
+        long,
+        env = "CERCIS_UNIONID_SEED_TOKEN",
+        default_value = "boot_seed_token_replace_me"
+    )]
+    unionid_seed_token: String,
+    #[arg(long, default_value_t = 300)]
+    gc_interval_secs: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let admin_token = match args.unionid_admin_token {
+        Some(tok) => tok,
+        None => std::env::var(&args.unionid_admin_token_env).map_err(|_| {
+            format!(
+                "missing --unionid-admin-token or environment variable '{}'",
+                args.unionid_admin_token_env
+            )
+        })?,
+    };
+
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let local_addr = listener.local_addr()?;
+    let public_port = args
+        .public_port
+        .or_else(|| parse_port_from_listen(&local_addr.to_string()));
+
+    let state = ServerState::new(ServerConfig {
+        base_domain: args.base_domain.clone(),
+        public_scheme: args.public_scheme,
+        public_port,
+        data_dir: args.data_dir,
+        web_dist_dir: args.web_dist,
+        master_secret: args.master_key,
+        allow_open_registration: args.allow_open_registration,
+        unionid_url: args.unionid_url,
+        unionid_admin_token: admin_token,
+        unionid_seed_db: args.unionid_seed_db,
+        unionid_seed_token: args.unionid_seed_token,
+        gc_interval: Duration::from_secs(args.gc_interval_secs.max(1)),
+    })?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let gc_handle = state.spawn_gc_worker(Arc::clone(&shutdown));
+    let app = build_router(Arc::clone(&state));
+
+    println!(
+        "cercis-server listening on http://{local_addr} (control plane: {})",
+        state.format_host_url(None)
+    );
+
+    let shutdown_signal = Arc::clone(&shutdown);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal.store(true, Ordering::Release);
+        })
+        .await?;
+
+    shutdown.store(true, Ordering::Release);
+    gc_handle.abort();
+    Ok(())
+}

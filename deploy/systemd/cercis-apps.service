@@ -1,0 +1,21 @@
+[Unit]
+Description=Cercis Apps Single-Node Control Plane & WASI 0.2 HTTP Gateway
+After=network.target unionid-hub.service
+Requires=unionid-hub.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/cercis/cercis.env
+ExecStart=/usr/local/bin/cercis-server \
+  --listen 127.0.0.1:7900 \
+  --base-domain apps.topix.im \
+  --data-dir /data/cercis \
+  --unionid-url http://127.0.0.1:7879 \
+  --unionid-admin-token-env CERCIS_UNIONID_ADMIN_TOKEN \
+  --web-dist /opt/cercis-apps/web/dist
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

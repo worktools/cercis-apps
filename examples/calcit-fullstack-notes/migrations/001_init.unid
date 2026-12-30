@@ -1,0 +1,7 @@
+type Note =
+  id int
+  title text
+  tag text
+
+table notes Note
+  key id

@@ -1,0 +1,75 @@
+# 腾讯云 CVM (XFS Reflink) + DNSPod 部署指南
+
+本文说明如何在单台腾讯云 Linux 虚拟机（Ubuntu 24.04 / Linux 6.8+）上完成 `cercis-apps` + `unionid v0.16.0` + DNSPod 单层泛域名 HTTPS 的生产部署。
+
+## 1. 准备 XFS Copy-on-Write (`reflink=1`) 数据卷
+
+腾讯云 CVM 默认根分区通常为 `ext4`，而内核与 `xfsprogs` 已默认预装。若挂载了独立 CBS 云硬盘（如 `/dev/vdb`），可直接格式化为 XFS；若仅有一块系统盘，可使用 `deploy/scripts/setup-xfs-reflink.sh` 创建稀疏 loopback XFS 卷挂载至 `/data/cercis`：
+
+```bash
+sudo bash deploy/scripts/setup-xfs-reflink.sh /data/cercis-xfs.img /data/cercis 20G
+```
+
+验证 CoW reflink 是否生效：
+
+```bash
+unionid run --db /data/cercis/unionid-dbs/_empty.redb --query "type Ping = { id: int }"
+unionid clone --source /data/cercis/unionid-dbs/_empty.redb --target /data/cercis/unionid-dbs/_probe.redb --require-reflink --format json
+rm -f /data/cercis/unionid-dbs/_probe.redb
+```
+
+输出 `"mode":"reflink"` 即表示零拷贝分支已就绪。
+
+## 2. 配置 DNSPod 单层泛域名与自动 TLS 证书
+
+假设根域名为 `topix.im`：
+
+1. 在 DNSPod 控制台添加 **2 条 A 记录**（与根域下既有的 `timegrass.topix.im`、`copyboard.topix.im` 等记录完全独立、互不干扰）：
+   - 主机记录 `apps` → `<CVM 公网 IP>`
+   - 主机记录 `*.apps` → `<CVM 公网 IP>`
+2. 使用 `acme.sh` 配合 DNSPod API Token 自动签发并续期单层泛域名证书：
+
+```bash
+export DP_Id="<你的 DNSPod Token ID>"
+export DP_Key="<你的 DNSPod Token Key>"
+sudo -E bash deploy/scripts/acme-dnspod.sh apps.topix.im /etc/cercis/tls
+```
+
+所有主版本域名（`https://<app>.apps.topix.im`）与预览分支域名（`https://r<seq>--<app>.apps.topix.im`）均归属同一层 `*.apps.topix.im`，后续新增任意数量应用与预览快照均无需再调用 DNSPod API。
+
+## 3. 启动 `unionid` 多库服务与 `cercis-apps`
+
+1. 配置 `/etc/cercis/cercis.env`：
+
+```bash
+CERCIS_MASTER_KEY="$(openssl rand -hex 32)"
+CERCIS_UNIONID_ADMIN_TOKEN="$(openssl rand -hex 32)"
+```
+
+2. 创建引导 Token 文件 `/data/cercis/boot-tokens.txt`（供 `_empty` 种子库初始化）：
+
+```text
+_empty=boot_seed_token_replace_me
+```
+
+3. 安装并启动 systemd 服务：
+
+```bash
+sudo cp deploy/systemd/unionid-hub.service deploy/systemd/cercis-apps.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now unionid-hub cercis-apps
+```
+
+4. 加载 `deploy/caddy/Caddyfile`（或等价 Nginx 配置），将 `apps.topix.im` 与 `*.apps.topix.im` 反向代理至 `127.0.0.1:7900`（透传 `Host` 头）。
+
+## 4. 定时备份
+
+将 `deploy/scripts/backup-cron.sh` 加入 root / 运维账号 crontab（每小时归档最近变更，按天保留最近 3 份快照）：
+
+```cron
+15 * * * * /opt/cercis-apps/deploy/scripts/backup-cron.sh /data/cercis /data/cercis-backups >> /var/log/cercis-backup.log 2>&1
+```
+
+## 限制
+
+- `*.apps.<domain>` 泛域名证书仅覆盖单层子域标签，预览版本必须使用双连字符格式 `r<seq>--<slug>.apps.<domain>`，应用 `slug` 不可包含连续双连字符 `--`。

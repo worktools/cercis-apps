@@ -1,0 +1,22 @@
+[Unit]
+Description=UnionID Multi-DB Hub with CoW Fork Admin API
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/cercis/cercis.env
+ExecStart=/usr/local/bin/unionid server \
+  --db-dir /data/cercis/unionid-dbs \
+  --tokens-file /data/cercis/boot-tokens.txt \
+  --admin-token-env CERCIS_UNIONID_ADMIN_TOKEN \
+  --no-tcp \
+  --http-addr 127.0.0.1:7879 \
+  --idle-close-secs 300 \
+  --redb-cache-mb 4 \
+  --worker-threads 2
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

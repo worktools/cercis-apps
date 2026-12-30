@@ -1,0 +1,771 @@
+//! End-to-end integration tests for `cercis-apps`:
+//! 1. Portable full control-plane + CLI browser-triggered device login (`cercis login`)
+//!    + snapshot deploy + CoW fork + `cercis verify` + Promote + Rollback + GC test (runs in CI).
+//! 2. Real `unionid v0.16.0` (`--db-dir --admin-token-env`) + Real Calcit `wasi:http/proxy@0.2`
+//!    (`examples/calcit-fullstack-notes/build/program.wasm`) full-stack CoW isolation &
+//!    production data continuity test (runs automatically whenever `unionid` & `program.wasm` exist).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use cercis_server::{ServerConfig, ServerState, build_router};
+use tokio::net::TcpListener;
+
+/// Lightweight in-memory `unionid v0.16.0` Admin + Query protocol stub so CI runners
+/// without a preinstalled `unionid` binary still exercise the full Cercis control-plane,
+/// browser-triggered `cercis login` CLI flow, CoW branch lifecycle, Promote, and Rollback.
+#[derive(Clone, Default)]
+struct MockUnionIdHub {
+    admin_token: String,
+    dbs: Arc<Mutex<BTreeMap<String, String>>>, // db_name -> token
+}
+
+async fn start_mock_unionid_hub(admin_token: &str, seed_token: &str) -> String {
+    let mut initial = BTreeMap::new();
+    initial.insert("_empty".to_owned(), seed_token.to_owned());
+    let hub = MockUnionIdHub {
+        admin_token: admin_token.to_owned(),
+        dbs: Arc::new(Mutex::new(initial)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/v1/admin/dbs",
+            get(
+                |State(h): State<MockUnionIdHub>, headers: HeaderMap| async move {
+                    if !check_bearer(&headers, &h.admin_token) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let map = h.dbs.lock().unwrap();
+                    let list: Vec<_> = map
+                        .keys()
+                        .map(|name| {
+                            serde_json::json!({
+                                "name": name,
+                                "open": false,
+                                "dynamic": name != "_empty",
+                                "exists": true,
+                                "bytes": 4096,
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({
+                        "version": 1,
+                        "ok": true,
+                        "dbs": list,
+                        "open_dbs": 0,
+                        "idle_dbs": list.len(),
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/admin/dbs/fork",
+            post(
+                |State(h): State<MockUnionIdHub>,
+                 headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    if !check_bearer(&headers, &h.admin_token) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let src = body["source"].as_str().unwrap_or("").to_owned();
+                    let dst = body["target"].as_str().unwrap_or("").to_owned();
+                    let mut map = h.dbs.lock().unwrap();
+                    if !map.contains_key(&src) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if map.contains_key(&dst) {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    let tok = format!("uid_fork_mock_{dst}");
+                    map.insert(dst.clone(), tok.clone());
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "version": 1,
+                            "ok": true,
+                            "source": src,
+                            "target": dst,
+                            "clone_mode": "reflink",
+                            "bytes": 4096,
+                            "token": tok,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/admin/dbs/{name}",
+            delete(
+                |State(h): State<MockUnionIdHub>,
+                 headers: HeaderMap,
+                 AxumPath(name): AxumPath<String>| async move {
+                    if !check_bearer(&headers, &h.admin_token) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if name == "_empty" {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    let removed = h.dbs.lock().unwrap().remove(&name).is_some();
+                    if !removed {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    Json(serde_json::json!({
+                        "version": 1,
+                        "ok": true,
+                        "name": name,
+                        "removed_file": true,
+                        "revoked_tokens": 1,
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/query",
+            post(
+                |State(h): State<MockUnionIdHub>,
+                 headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let authed = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .is_some_and(|tok| h.dbs.lock().unwrap().values().any(|v| v == tok));
+                    if !authed {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(serde_json::json!({
+                        "version": 1,
+                        "request_id": body["request_id"],
+                        "ok": true,
+                        "message": "ok",
+                        "rows": [],
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .with_state(hub);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn check_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|tok| tok == expected)
+}
+
+fn cercis_cli_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf();
+        let bin = workspace_root.join("target/debug/cercis");
+        if !bin.is_file() {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "cercis-cli"])
+                .current_dir(&workspace_root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "build cercis-cli binary");
+        }
+        bin
+    })
+    .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin_tok = "mock_unionid_admin_tok_123456";
+    let seed_tok = "mock_unionid_seed_tok_123456";
+    let unionid_url = start_mock_unionid_hub(admin_tok, seed_tok).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_url = format!("http://127.0.0.1:{port}");
+
+    let state = ServerState::new(ServerConfig {
+        base_domain: "apps.test.local".into(),
+        public_scheme: "http".into(),
+        public_port: Some(port),
+        data_dir: tmp.path().join("cercis-data"),
+        web_dist_dir: None,
+        master_secret: "test-master-secret-key-at-least-16-chars".into(),
+        allow_open_registration: false,
+        unionid_url,
+        unionid_admin_token: admin_tok.into(),
+        unionid_seed_db: "_empty".into(),
+        unionid_seed_token: seed_tok.into(),
+        gc_interval: Duration::from_secs(60),
+    })
+    .unwrap();
+    let router = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1. Bootstrap first Admin via web API (simulating user signing in on the web console).
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reg_resp: serde_json::Value = http
+        .post(format!("{server_url}/api/v1/auth/register"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "email": "alice@example.com",
+            "password": "password-12345",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp["ok"], true);
+    assert_eq!(reg_resp["user"]["role"], "admin");
+    // Ensure password_hash is NEVER leaked in API JSON!
+    assert!(reg_resp["user"].get("password_hash").is_none());
+    let web_session_token = reg_resp["session_token"].as_str().unwrap().to_owned();
+
+    // 2. Test full `cercis login --no-browser` CLI flow approved from the web session!
+    let creds_file = tmp.path().join("cli-credentials.json");
+    let cli_bin = cercis_cli_bin();
+    let mut login_child = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--profile",
+            "e2e",
+            "--format",
+            "json",
+            "login",
+            "--server-url",
+            &server_url,
+            "--label",
+            "e2e-laptop",
+            "--no-browser",
+            "--timeout-secs",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait briefly for CLI to create the device session, then approve it via web API!
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Discover the pending user_code from meta store and approve via HTTP API as `alice`.
+    let approve_http = http.clone();
+    let approve_server_url = server_url.clone();
+    let state_ref = Arc::clone(&state);
+    // Find pending code in redb via public method or query: let's look up via meta store?
+    // Wait: CLI writes no stdout in `--format json` until completion, so let's read the single device session!
+    // Even simpler: test the HTTP device-start + approve + CLI poll, OR find the user_code!
+    // Wait: how can the test read `user_code` when `login_child` is running in `--format json`?
+    // If we run `login` in human mode (default), `cercis login` prints `校验码 (Code): XXXX-YYYY` to stderr immediately!
+    let _ = login_child.kill();
+    let _ = login_child.wait();
+
+    let mut login_child = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--profile",
+            "e2e",
+            "login",
+            "--server-url",
+            &server_url,
+            "--label",
+            "e2e-laptop",
+            "--no-browser",
+            "--timeout-secs",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr_handle = login_child.stderr.take().unwrap();
+    let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stderr_handle);
+        let mut tx_opt = Some(code_tx);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(idx) = line.find("(Code):") {
+                let code = line[idx + 7..].trim().to_owned();
+                if let Some(tx) = tx_opt.take() {
+                    let _ = tx.send(code);
+                }
+            }
+        }
+    });
+
+    let user_code = tokio::time::timeout(Duration::from_secs(5), code_rx)
+        .await
+        .expect("CLI printed user_code")
+        .unwrap();
+
+    // Web console queries `/api/v1/auth/cli-device/{user_code}` and clicks Approve!
+    let info_resp: serde_json::Value = approve_http
+        .get(format!(
+            "{approve_server_url}/api/v1/auth/cli-device/{user_code}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info_resp["client_label"], "e2e-laptop");
+    assert_eq!(info_resp["status"], "pending");
+
+    let approved_resp: serde_json::Value = approve_http
+        .post(format!(
+            "{approve_server_url}/api/v1/auth/cli-device/approve"
+        ))
+        .bearer_auth(&web_session_token)
+        .json(&serde_json::json!({ "user_code": user_code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved_resp["ok"], true);
+    assert_eq!(approved_resp["approved_username"], "alice");
+
+    // Trigger local loopback callback URL so CLI wakes immediately (<50ms)!
+    if let Some(cb) = approved_resp["callback_url"].as_str() {
+        let _ = approve_http.get(cb).send().await;
+    }
+
+    let login_out = tokio::task::spawn_blocking(move || login_child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        login_out.status.success(),
+        "cercis login failed: {}",
+        String::from_utf8_lossy(&login_out.stdout)
+    );
+    assert!(creds_file.is_file());
+
+    // 3. Use `cercis` CLI (authenticated solely via `creds_file` profile `e2e`, ZERO env vars!)
+    //    to run `whoami`, deploy r1 + r2, verify preview & prod, promote, and rollback!
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(&cli_bin)
+            .args([
+                "--credentials-file",
+                creds_file.to_str().unwrap(),
+                "--profile",
+                "e2e",
+                "--format",
+                "json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cercis {:?} failed: stdout={}, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let who = run_cli(&["whoami"]);
+    assert_eq!(who["me"]["user"]["username"], "alice");
+
+    // Prepare v1 & v2 frontend directories.
+    let fe_v1 = tmp.path().join("fe-v1");
+    std::fs::create_dir_all(&fe_v1).unwrap();
+    std::fs::write(fe_v1.join("index.html"), "<h1>Snapshot v1</h1>").unwrap();
+
+    let fe_v2 = tmp.path().join("fe-v2");
+    std::fs::create_dir_all(&fe_v2).unwrap();
+    std::fs::write(fe_v2.join("index.html"), "<h1>Snapshot v2</h1>").unwrap();
+
+    // Deploy r1 with `--create-if-missing --promote`.
+    let dep1 = run_cli(&[
+        "deploy",
+        "--slug",
+        "portal",
+        "--frontend-dir",
+        fe_v1.to_str().unwrap(),
+        "--create-if-missing",
+        "--promote",
+        "--summary",
+        "v1 release",
+    ]);
+    assert_eq!(dep1["promoted"], true);
+    assert_eq!(dep1["revision"]["seq"], 1);
+
+    let ver_prod_v1 = run_cli(&["verify", "portal", "--path", "/"]);
+    assert_eq!(ver_prod_v1["served_revision"], "r1");
+    assert!(
+        ver_prod_v1["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot v1")
+    );
+
+    // Deploy r2 as a preview (WITHOUT promoting yet).
+    let dep2 = run_cli(&[
+        "deploy",
+        "--slug",
+        "portal",
+        "--frontend-dir",
+        fe_v2.to_str().unwrap(),
+        "--summary",
+        "v2 preview",
+    ]);
+    assert_eq!(dep2["promoted"], false);
+    assert_eq!(dep2["revision"]["seq"], 2);
+    assert_eq!(dep2["revision"]["clone_mode"], "reflink");
+
+    // Production still serves r1, while preview `r2--portal` serves r2 simultaneously!
+    let ver_prod_still_v1 = run_cli(&["verify", "portal", "--path", "/"]);
+    assert_eq!(ver_prod_still_v1["served_revision"], "r1");
+
+    let ver_preview_v2 = run_cli(&["verify", "portal", "--revision", "2", "--path", "/"]);
+    assert_eq!(ver_preview_v2["served_revision"], "r2");
+    assert!(
+        ver_preview_v2["body_preview"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot v2")
+    );
+
+    // Promote r2 -> production now serves r2!
+    let prom2 = run_cli(&["promote", "portal", "2"]);
+    assert_eq!(prom2["promoted"], true);
+    let ver_prod_v2 = run_cli(&["verify", "portal", "--path", "/"]);
+    assert_eq!(ver_prod_v2["served_revision"], "r2");
+
+    // Rollback -> production switches back to r1!
+    let rb = run_cli(&["rollback", "portal"]);
+    assert_eq!(rb["revision"]["seq"], 1);
+    let ver_after_rb = run_cli(&["verify", "portal", "--path", "/"]);
+    assert_eq!(ver_after_rb["served_revision"], "r1");
+
+    let _ = state_ref.run_gc_pass().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
+    // Locate real `unionid` v0.16.0+ binary and `examples/calcit-fullstack-notes/build/program.wasm`.
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf();
+    let example_dir = workspace_root.join("examples/calcit-fullstack-notes");
+    let wasm_path = example_dir.join("build/program.wasm");
+
+    let sibling_unionid = workspace_root
+        .parent()
+        .map(|p| p.join("unionid/target/debug/unionid"))
+        .filter(|p| p.is_file());
+    let unionid_bin = sibling_unionid.or_else(|| {
+        Command::new("which")
+            .arg("unionid")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_file())
+    });
+
+    let (Some(unionid_bin), true) = (unionid_bin, wasm_path.is_file()) else {
+        eprintln!(
+            "skipping real unionid + Calcit WASI E2E test (unionid binary or build/program.wasm not present on this runner)"
+        );
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("unionid-dbs");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let tokens_file = tmp.path().join("tokens.txt");
+    let seed_tok = "real_seed_token_empty_db_1234";
+    let admin_tok = "real_unionid_admin_token_9876";
+    std::fs::write(&tokens_file, format!("_empty={seed_tok}\n")).unwrap();
+
+    // Pick a free port for unionid server.
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unionid_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+    let unionid_addr = format!("127.0.0.1:{unionid_port}");
+    let unionid_url = format!("http://{unionid_addr}");
+
+    let mut unionid_child = Command::new(&unionid_bin)
+        .args([
+            "server",
+            "--db-dir",
+            db_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--admin-token-env",
+            "TEST_CERCIS_UID_ADMIN",
+            "--no-tcp",
+            "--http-addr",
+            &unionid_addr,
+            "--idle-close-secs",
+            "30",
+        ])
+        .env("TEST_CERCIS_UID_ADMIN", admin_tok)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    // Wait until unionid HTTP server is ready.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for _ in 0..40 {
+        if http
+            .get(format!("{unionid_url}/v1/admin/dbs"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let cercis_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cercis_port = cercis_listener.local_addr().unwrap().port();
+    let cercis_url = format!("http://127.0.0.1:{cercis_port}");
+
+    let state = ServerState::new(ServerConfig {
+        base_domain: "apps.topix.test".into(),
+        public_scheme: "http".into(),
+        public_port: Some(cercis_port),
+        data_dir: tmp.path().join("cercis-data"),
+        web_dist_dir: Some(workspace_root.join("web/dist")),
+        master_secret: "real-e2e-master-secret-key-2026-cercis".into(),
+        allow_open_registration: false,
+        unionid_url: unionid_url.clone(),
+        unionid_admin_token: admin_tok.into(),
+        unionid_seed_db: "_empty".into(),
+        unionid_seed_token: seed_tok.into(),
+        gc_interval: Duration::from_secs(60),
+    })
+    .unwrap();
+    let router = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        let _ = axum::serve(cercis_listener, router).await;
+    });
+
+    let cli_bin = cercis_cli_bin();
+    let creds_file = tmp.path().join("real-creds.json");
+
+    // 1. Register via `cercis register` and deploy `examples/calcit-fullstack-notes` r1 (promoted)!
+    let reg_out = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--server",
+            &cercis_url,
+            "--format",
+            "json",
+            "register",
+            "--username",
+            "tiye",
+            "--email",
+            "tiye@topix.im",
+            "--password",
+            "strong-pass-2026",
+        ])
+        .output()
+        .unwrap();
+    assert!(reg_out.status.success());
+
+    let deploy_r1 = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "deploy",
+            "--dir",
+            example_dir.to_str().unwrap(),
+            "--skip-build",
+            "--create-if-missing",
+            "--promote",
+            "--summary",
+            "Initial full-stack Calcit WASI + Respo notes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        deploy_r1.status.success(),
+        "deploy r1 failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&deploy_r1.stdout),
+        String::from_utf8_lossy(&deploy_r1.stderr)
+    );
+    let dep1_json: serde_json::Value = serde_json::from_slice(&deploy_r1.stdout).unwrap();
+    assert_eq!(dep1_json["promoted"], true);
+    #[cfg(target_os = "macos")]
+    assert_eq!(dep1_json["revision"]["clone_mode"], "reflink");
+
+    // 2. Verify `/api/health` on live production WASI 0.2 HTTP Component via `cercis verify`!
+    let verify_health = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "verify",
+            "notes",
+            "--path",
+            "/api/health",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_health.status.success(),
+        "verify /api/health failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&verify_health.stdout),
+        String::from_utf8_lossy(&verify_health.stderr)
+    );
+
+    // 3. Insert a production note via the Calcit WASI 0.2 HTTP Component -> UnionID prod DB!
+    let prod_post: serde_json::Value = http
+        .post(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .json(&serde_json::json!({ "title": "Prod Note 1", "tag": "work" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prod_post["ok"], true, "prod_post: {prod_post}");
+    assert_eq!(prod_post["note"]["title"], "Prod Note 1");
+
+    // 4. Deploy r2 as a CoW Preview Revision (WITHOUT migration, inheriting `Prod Note 1` via APFS/XFS reflink!).
+    let deploy_r2 = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "deploy",
+            "--slug",
+            "notes",
+            "--frontend-dir",
+            example_dir.join("dist").to_str().unwrap(),
+            "--wasm-file",
+            wasm_path.to_str().unwrap(),
+            "--skip-build",
+            "--summary",
+            "r2 isolated CoW preview",
+        ])
+        .output()
+        .unwrap();
+    assert!(deploy_r2.status.success());
+
+    // 5. Preview `r2--notes.apps.topix.test` ALREADY sees `Prod Note 1` via CoW fork,
+    //    and inserting `Preview Dirty Note` into `r2--notes` does NOT pollute production `notes`!
+    let preview_post: serde_json::Value = http
+        .post(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "r2--notes.apps.topix.test")
+        .json(&serde_json::json!({ "title": "Preview Dirty Note", "tag": "experiment" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_post["ok"], true);
+
+    let preview_list: serde_json::Value = http
+        .get(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "r2--notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_list["env"], "preview");
+    assert_eq!(preview_list["revision"], "r2");
+    assert_eq!(preview_list["notes"].as_array().unwrap().len(), 2);
+
+    let prod_list_before_promote: serde_json::Value = http
+        .get(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prod_list_before_promote["env"], "production");
+    assert_eq!(prod_list_before_promote["revision"], "r1");
+    assert_eq!(
+        prod_list_before_promote["notes"].as_array().unwrap().len(),
+        1
+    );
+
+    // 6. Promote r2 -> production now runs `r2` AND preserves clean production data (`1` note, NOT polluted by preview)!
+    let prom_r2 = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "promote",
+            "notes",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(prom_r2.status.success());
+
+    let prod_list_after_promote: serde_json::Value = http
+        .get(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prod_list_after_promote["env"], "production");
+    assert_eq!(prod_list_after_promote["revision"], "r2");
+    assert_eq!(
+        prod_list_after_promote["notes"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(prod_list_after_promote["notes"][0]["title"], "Prod Note 1");
+
+    let _ = unionid_child.kill();
+    let _ = unionid_child.wait();
+}

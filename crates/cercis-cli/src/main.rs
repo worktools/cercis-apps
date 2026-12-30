@@ -1,0 +1,1476 @@
+//! `cercis` — Local CLI for `cercis-apps` with browser-triggered device login,
+//! isolated profile credentials (`~/.config/cercis/credentials.json`), full-stack
+//! snapshot packaging & deployment, CoW preview verification, and `--format json`
+//! output for local AI coding agents.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
+use cercis_core::{AppMemberRole, CercisManifest};
+use clap::{Parser, Subcommand, ValueEnum};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum OutputFormat {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum MemberRoleArg {
+    Owner,
+    Maintainer,
+    Viewer,
+}
+
+impl From<MemberRoleArg> for AppMemberRole {
+    fn from(value: MemberRoleArg) -> Self {
+        match value {
+            MemberRoleArg::Owner => Self::Owner,
+            MemberRoleArg::Maintainer => Self::Maintainer,
+            MemberRoleArg::Viewer => Self::Viewer,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cercis",
+    version,
+    about = "CLI for Cercis Apps full-stack WASI + UnionID CoW snapshot platform"
+)]
+struct Cli {
+    /// Named credential profile in ~/.config/cercis/credentials.json.
+    #[arg(long, global = true, default_value = "default")]
+    profile: String,
+    /// Control-plane server URL (overrides saved profile URL).
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// Explicit API token (overrides saved profile token without reading unrelated env vars).
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Override Path to credentials file (used in isolated tests).
+    #[arg(long, global = true, hide = true)]
+    credentials_file: Option<PathBuf>,
+    #[arg(long, global = true, value_enum, default_value = "human")]
+    format: OutputFormat,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Trigger browser web authorization to sign in locally and store a profile token.
+    Login {
+        /// Server URL to authenticate against (e.g. https://apps.topix.im).
+        #[arg(long)]
+        server_url: Option<String>,
+        /// Human label shown on the web confirmation card.
+        #[arg(long)]
+        label: Option<String>,
+        /// Print the authorization URL instead of opening the system browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Maximum seconds to wait for browser approval.
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
+    /// Bootstrap or register an account directly and store a Personal Access Token locally.
+    Register {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        password: String,
+    },
+    /// Show the currently authenticated user and active profile.
+    Whoami,
+    /// Remove the stored token for the selected profile.
+    Logout,
+    /// Initialize a `cercis.toml` manifest in a local project directory.
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Manage applications.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// Manage application environment secrets and outbound egress allowlists.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Manage project-level RBAC members on an application.
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
+    /// Build, package, and deploy a full-stack snapshot revision (CoW preview by default).
+    Deploy {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Override app slug (required if cercis.toml is absent).
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        frontend_dir: Option<PathBuf>,
+        #[arg(long)]
+        wasm_file: Option<PathBuf>,
+        #[arg(long)]
+        migration_file: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Immediately promote this revision to production after deploying.
+        #[arg(long)]
+        promote: bool,
+        /// Create the app automatically if it does not exist yet.
+        #[arg(long)]
+        create_if_missing: bool,
+        /// Skip running `[build]` commands from cercis.toml.
+        #[arg(long)]
+        skip_build: bool,
+        /// Preview TTL in hours before automatic CoW branch GC (0 = no expiry).
+        #[arg(long, default_value_t = 72)]
+        ttl_hours: u64,
+    },
+    /// Inspect, pin, or delete snapshot revisions.
+    Rev {
+        #[command(subcommand)]
+        command: RevCommand,
+    },
+    /// Promote a tested snapshot revision to the active production domain.
+    Promote {
+        slug: String,
+        revision: u64,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Roll back an application to its previous archived production revision.
+    Rollback { slug: String },
+    /// Smoke-verify a live production app or a specific CoW preview revision and inspect runtime logs.
+    Verify {
+        slug: String,
+        /// Verify a specific preview revision (`r<seq>--<slug>`) instead of active production.
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = "/")]
+        path: String,
+        #[arg(long, default_value_t = 200)]
+        expect_status: u16,
+    },
+    /// Fetch recent WASI HTTP request and stderr/trap logs for an application.
+    Logs {
+        slug: String,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// List or decide promote approval requests.
+    Approvals {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AppCommand {
+    List,
+    Create {
+        slug: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "/api/")]
+        api_prefix: String,
+        #[arg(long)]
+        require_approval: bool,
+    },
+    Info {
+        slug: String,
+    },
+    Delete {
+        slug: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCommand {
+    List {
+        slug: String,
+    },
+    Set {
+        slug: String,
+        /// KEY=VALUE pairs.
+        pairs: Vec<String>,
+        /// Replace allowed outbound HTTP origins (repeatable).
+        #[arg(long)]
+        allow_egress: Vec<String>,
+    },
+    Unset {
+        slug: String,
+        keys: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemberCommand {
+    List {
+        slug: String,
+    },
+    Add {
+        slug: String,
+        username: String,
+        #[arg(long, value_enum, default_value = "maintainer")]
+        role: MemberRoleArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RevCommand {
+    List {
+        slug: String,
+    },
+    Info {
+        slug: String,
+        seq: u64,
+    },
+    Pin {
+        slug: String,
+        seq: u64,
+        #[arg(long)]
+        unpin: bool,
+    },
+    Delete {
+        slug: String,
+        seq: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalCommand {
+    List,
+    Approve {
+        id: u64,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    Reject {
+        id: u64,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CredentialsFile {
+    #[serde(default)]
+    profiles: BTreeMap<String, ProfileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProfileEntry {
+    server_url: String,
+    token: String,
+    username: Option<String>,
+}
+
+fn default_credentials_path() -> Result<PathBuf, String> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("cercis/credentials.json"));
+    }
+    let home = std::env::var("HOME").map_err(|_| {
+        "cannot determine HOME directory for ~/.config/cercis/credentials.json".to_owned()
+    })?;
+    Ok(PathBuf::from(home).join(".config/cercis/credentials.json"))
+}
+
+fn load_credentials(path: &Path) -> Result<CredentialsFile, String> {
+    if !path.is_file() {
+        return Ok(CredentialsFile::default());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read credentials '{}': {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse credentials '{}': {e}", path.display()))
+}
+
+fn save_credentials(path: &Path, creds: &CredentialsFile) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create config dir '{}': {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(creds).map_err(|e| e.to_string())?;
+    fs::write(path, &json).map_err(|e| format!("write credentials '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+struct ResolvedAuth {
+    server_url: String,
+    token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl ResolvedAuth {
+    fn from_cli(cli: &Cli, creds_path: &Path, require_token: bool) -> Result<Self, String> {
+        let creds = load_credentials(creds_path)?;
+        let saved = creds.profiles.get(&cli.profile);
+        let server_url = cli
+            .server
+            .clone()
+            .or_else(|| saved.map(|p| p.server_url.clone()))
+            .unwrap_or_else(|| "http://127.0.0.1:7900".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+        let token = cli.token.clone().or_else(|| saved.map(|p| p.token.clone()));
+        if require_token && token.is_none() {
+            return Err(format!(
+                "not logged in for profile '{}' (run `cercis login --server {server_url}` first)",
+                cli.profile
+            ));
+        }
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
+        if server_url.contains("127.0.0.1") || server_url.contains("localhost") {
+            builder = builder.no_proxy();
+        }
+        let http = builder
+            .build()
+            .map_err(|e| format!("build HTTP client: {e}"))?;
+        Ok(Self {
+            server_url,
+            token,
+            http,
+        })
+    }
+
+    async fn api_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}{path}", self.server_url);
+        let mut req = self.http.request(method, &url);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(payload) = body {
+            req = req.json(&payload);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("request to {url} failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+            serde_json::json!({
+                "ok": status.is_success(),
+                "raw": text,
+            })
+        });
+        if !status.is_success()
+            || parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        {
+            let msg = parsed
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&text);
+            return Err(format!("API error ({status}): {msg}"));
+        }
+        Ok(parsed)
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let format = cli.format;
+    if let Err(err) = run(cli).await {
+        if format == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "error": err,
+                })
+            );
+        } else {
+            eprintln!("error: {err}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    let creds_path = match &cli.credentials_file {
+        Some(p) => p.clone(),
+        None => default_credentials_path()?,
+    };
+    let format = cli.format;
+
+    match &cli.command {
+        Commands::Login {
+            server_url,
+            label,
+            no_browser,
+            timeout_secs,
+        } => {
+            let mut creds = load_credentials(&creds_path)?;
+            let target_server = server_url
+                .clone()
+                .or_else(|| cli.server.clone())
+                .or_else(|| {
+                    creds
+                        .profiles
+                        .get(&cli.profile)
+                        .map(|p| p.server_url.clone())
+                })
+                .unwrap_or_else(|| "http://127.0.0.1:7900".to_owned())
+                .trim_end_matches('/')
+                .to_owned();
+
+            // Ephemeral local loopback callback listener to wake up immediately on local browser approval.
+            let callback_listener = TcpListener::bind("127.0.0.1:0").await.ok();
+            let callback_url = callback_listener
+                .as_ref()
+                .and_then(|l| l.local_addr().ok())
+                .map(|addr| format!("http://127.0.0.1:{}/callback", addr.port()));
+
+            let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+            if let Some(listener) = callback_listener {
+                tokio::spawn(async move {
+                    if let Ok((mut socket, _)) = listener.accept().await {
+                        let mut buf = [0_u8; 1024];
+                        let _ = socket.read(&mut buf).await;
+                        let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:system-ui;text-align:center;padding:48px'><h2>Cercis CLI 已完成授权</h2><p>可以关闭此标签页返回终端。</p></body></html>";
+                        let _ = socket.write_all(html.as_bytes()).await;
+                        let _ = wake_tx.send(()).await;
+                    }
+                });
+            }
+
+            let client_label = label.clone().unwrap_or_else(detect_machine_label);
+            let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(20));
+            if target_server.contains("127.0.0.1") || target_server.contains("localhost") {
+                builder = builder.no_proxy();
+            }
+            let http = builder.build().map_err(|e| e.to_string())?;
+
+            let start_resp: serde_json::Value = http
+                .post(format!("{target_server}/api/v1/auth/cli-device/start"))
+                .json(&serde_json::json!({
+                    "client_label": client_label,
+                    "callback_url": callback_url,
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("connect to {target_server}: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("decode device start response: {e}"))?;
+
+            if start_resp.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err(format!("start CLI login failed: {start_resp}"));
+            }
+
+            let device_code = start_resp["device_code"]
+                .as_str()
+                .ok_or("missing device_code")?
+                .to_owned();
+            let user_code = start_resp["user_code"]
+                .as_str()
+                .ok_or("missing user_code")?
+                .to_owned();
+            let authorize_url = start_resp["authorize_url"]
+                .as_str()
+                .ok_or("missing authorize_url")?
+                .to_owned();
+
+            if format == OutputFormat::Human {
+                eprintln!("请在浏览器确认 Cercis CLI 授权：");
+                eprintln!("  校验码 (Code): {user_code}");
+                eprintln!("  授权链接 (URL): {authorize_url}");
+            }
+            if !*no_browser {
+                try_open_browser(&authorize_url);
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(*timeout_secs);
+            loop {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for browser authorization".into());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    _ = wake_rx.recv() => {}
+                }
+
+                let poll_resp: serde_json::Value = http
+                    .post(format!("{target_server}/api/v1/auth/cli-device/poll"))
+                    .json(&serde_json::json!({ "device_code": device_code }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("poll device status: {e}"))?
+                    .json()
+                    .await
+                    .map_err(|e| format!("decode poll response: {e}"))?;
+
+                if poll_resp.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                    let msg = poll_resp
+                        .pointer("/error/message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("CLI login rejected or expired");
+                    return Err(msg.to_owned());
+                }
+
+                if poll_resp.get("status").and_then(serde_json::Value::as_str) == Some("approved") {
+                    let token = poll_resp["token"]
+                        .as_str()
+                        .ok_or("missing approved token")?
+                        .to_owned();
+                    let username = poll_resp["username"].as_str().map(str::to_owned);
+                    creds.profiles.insert(
+                        cli.profile.clone(),
+                        ProfileEntry {
+                            server_url: target_server.clone(),
+                            token,
+                            username: username.clone(),
+                        },
+                    );
+                    save_credentials(&creds_path, &creds)?;
+                    print_output(
+                        format,
+                        &serde_json::json!({
+                            "ok": true,
+                            "profile": cli.profile,
+                            "server_url": target_server,
+                            "username": username,
+                            "credentials_file": creds_path,
+                        }),
+                        &format!(
+                            "logged in as '{}' on {} (profile '{}')",
+                            username.as_deref().unwrap_or("user"),
+                            target_server,
+                            cli.profile
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        Commands::Register {
+            username,
+            email,
+            password,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, false)?;
+            let reg = auth
+                .api_json(
+                    reqwest::Method::POST,
+                    "/api/v1/auth/register",
+                    Some(serde_json::json!({
+                        "username": username,
+                        "email": email,
+                        "password": password,
+                    })),
+                )
+                .await?;
+            let sess_tok = reg["session_token"]
+                .as_str()
+                .ok_or("missing session_token")?
+                .to_owned();
+            // Exchange session for a durable PAT stored in ~/.config/cercis/credentials.json.
+            let temp_auth = ResolvedAuth {
+                server_url: auth.server_url.clone(),
+                token: Some(sess_tok),
+                http: auth.http.clone(),
+            };
+            let pat_resp = temp_auth
+                .api_json(
+                    reqwest::Method::POST,
+                    "/api/v1/tokens",
+                    Some(serde_json::json!({
+                        "name": format!("cli:{}", detect_machine_label()),
+                    })),
+                )
+                .await?;
+            let pat = pat_resp["token"]
+                .as_str()
+                .ok_or("missing PAT token")?
+                .to_owned();
+
+            let mut creds = load_credentials(&creds_path)?;
+            creds.profiles.insert(
+                cli.profile.clone(),
+                ProfileEntry {
+                    server_url: auth.server_url.clone(),
+                    token: pat,
+                    username: Some(username.clone()),
+                },
+            );
+            save_credentials(&creds_path, &creds)?;
+            print_output(
+                format,
+                &serde_json::json!({
+                    "ok": true,
+                    "profile": cli.profile,
+                    "server_url": auth.server_url,
+                    "user": reg["user"],
+                }),
+                &format!(
+                    "registered '{}' and saved token to profile '{}'",
+                    username, cli.profile
+                ),
+            );
+        }
+
+        Commands::Whoami => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let me = auth
+                .api_json(reqwest::Method::GET, "/api/v1/auth/me", None)
+                .await?;
+            let uname = me
+                .pointer("/user/username")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<unauthenticated>");
+            let role = me
+                .pointer("/user/role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            print_output(
+                format,
+                &serde_json::json!({
+                    "ok": true,
+                    "profile": cli.profile,
+                    "server_url": auth.server_url,
+                    "me": me,
+                }),
+                &format!(
+                    "profile: {}\nserver:  {}\nuser:    {uname} ({role})",
+                    cli.profile, auth.server_url
+                ),
+            );
+        }
+
+        Commands::Logout => {
+            let mut creds = load_credentials(&creds_path)?;
+            let removed = creds.profiles.remove(&cli.profile).is_some();
+            save_credentials(&creds_path, &creds)?;
+            print_output(
+                format,
+                &serde_json::json!({
+                    "ok": true,
+                    "profile": cli.profile,
+                    "removed": removed,
+                }),
+                &format!("logged out profile '{}'", cli.profile),
+            );
+        }
+
+        Commands::Init { dir, slug } => {
+            fs::create_dir_all(dir).map_err(|e| format!("create '{}': {e}", dir.display()))?;
+            let inferred_slug = slug.clone().unwrap_or_else(|| {
+                dir.canonicalize()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "my-app".into())
+                    .to_ascii_lowercase()
+            });
+            cercis_core::validate_app_slug(&inferred_slug).map_err(|e| e.to_string())?;
+            let manifest_path = dir.join("cercis.toml");
+            if manifest_path.exists() {
+                return Err(format!("'{}' already exists", manifest_path.display()));
+            }
+            let template = format!(
+                r#"[app]
+slug = "{inferred_slug}"
+name = "{inferred_slug}"
+api_prefix = "/api/"
+
+[build]
+frontend_cmd = "calcit calcit.cirru --entry web js && npx vite build"
+frontend_dir = "dist"
+wasm_cmd = "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
+wasm_file = "build/program.wasm"
+migration_file = "migrations/001_init.unid"
+
+[runtime]
+allowed_egress_origins = []
+"#
+            );
+            fs::write(&manifest_path, template)
+                .map_err(|e| format!("write '{}': {e}", manifest_path.display()))?;
+            print_output(
+                format,
+                &serde_json::json!({
+                    "ok": true,
+                    "manifest": manifest_path,
+                    "slug": inferred_slug,
+                }),
+                &format!("initialized {}", manifest_path.display()),
+            );
+        }
+
+        Commands::App { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                AppCommand::List => {
+                    let res = auth
+                        .api_json(reqwest::Method::GET, "/api/v1/apps", None)
+                        .await?;
+                    let mut lines = Vec::new();
+                    if let Some(apps) = res["apps"].as_array() {
+                        for app in apps {
+                            let slug = app["slug"].as_str().unwrap_or("-");
+                            let active = app["active_revision_seq"]
+                                .as_u64()
+                                .map_or_else(|| "none".into(), |s| format!("r{s}"));
+                            let url = app["active_url"].as_str().unwrap_or("-");
+                            lines.push(format!("{slug:<20} active={active:<6} {url}"));
+                        }
+                    }
+                    let summary = if lines.is_empty() {
+                        "no applications found".to_owned()
+                    } else {
+                        lines.join("\n")
+                    };
+                    print_output(format, &res, &summary);
+                }
+                AppCommand::Create {
+                    slug,
+                    name,
+                    api_prefix,
+                    require_approval,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            "/api/v1/apps",
+                            Some(serde_json::json!({
+                                "slug": slug,
+                                "name": name,
+                                "api_prefix": api_prefix,
+                                "require_approval": require_approval,
+                            })),
+                        )
+                        .await?;
+                    let url = res
+                        .pointer("/app/active_url")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("-");
+                    let mode = res["db_clone_mode"].as_str().unwrap_or("-");
+                    print_output(
+                        format,
+                        &res,
+                        &format!("created app '{slug}' (url: {url}, db_clone_mode: {mode})"),
+                    );
+                }
+                AppCommand::Info { slug } => {
+                    let res = auth
+                        .api_json(reqwest::Method::GET, &format!("/api/v1/apps/{slug}"), None)
+                        .await?;
+                    let pretty = serde_json::to_string_pretty(&res).unwrap_or_default();
+                    print_output(format, &res, &pretty);
+                }
+                AppCommand::Delete { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::DELETE,
+                            &format!("/api/v1/apps/{slug}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(format, &res, &format!("deleted app '{slug}'"));
+                }
+            }
+        }
+
+        Commands::Env { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                EnvCommand::List { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/env"),
+                            None,
+                        )
+                        .await?;
+                    let pretty = serde_json::to_string_pretty(&res).unwrap_or_default();
+                    print_output(format, &res, &pretty);
+                }
+                EnvCommand::Set {
+                    slug,
+                    pairs,
+                    allow_egress,
+                } => {
+                    let mut set_map = BTreeMap::new();
+                    for pair in pairs {
+                        let (k, v) = pair
+                            .split_once('=')
+                            .ok_or_else(|| format!("expected KEY=VALUE, got '{pair}'"))?;
+                        set_map.insert(k.to_owned(), v.to_owned());
+                    }
+                    let mut body = serde_json::json!({ "set": set_map });
+                    if !allow_egress.is_empty() {
+                        body["allowed_egress_origins"] = serde_json::json!(allow_egress);
+                    }
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::PUT,
+                            &format!("/api/v1/apps/{slug}/env"),
+                            Some(body),
+                        )
+                        .await?;
+                    print_output(format, &res, &format!("updated env for '{slug}'"));
+                }
+                EnvCommand::Unset { slug, keys } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::PUT,
+                            &format!("/api/v1/apps/{slug}/env"),
+                            Some(serde_json::json!({ "unset": keys })),
+                        )
+                        .await?;
+                    print_output(format, &res, &format!("removed env keys on '{slug}'"));
+                }
+            }
+        }
+
+        Commands::Member { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                MemberCommand::List { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/members"),
+                            None,
+                        )
+                        .await?;
+                    let pretty = serde_json::to_string_pretty(&res).unwrap_or_default();
+                    print_output(format, &res, &pretty);
+                }
+                MemberCommand::Add {
+                    slug,
+                    username,
+                    role,
+                } => {
+                    let role_model: AppMemberRole = (*role).into();
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/members"),
+                            Some(serde_json::json!({
+                                "username": username,
+                                "role": role_model,
+                            })),
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("granted {role_model:?} on '{slug}' to '{username}'"),
+                    );
+                }
+            }
+        }
+
+        Commands::Deploy {
+            dir,
+            slug,
+            frontend_dir,
+            wasm_file,
+            migration_file,
+            summary,
+            promote,
+            create_if_missing,
+            skip_build,
+            ttl_hours,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let manifest_path = dir.join("cercis.toml");
+            let manifest = if manifest_path.is_file() {
+                let raw = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("read '{}': {e}", manifest_path.display()))?;
+                Some(CercisManifest::parse_toml(&raw).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
+            let app_slug = slug
+                .clone()
+                .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
+                .ok_or("missing app slug: pass --slug <slug> or add cercis.toml")?;
+
+            if !*skip_build && let Some(m) = &manifest {
+                if let Some(cmd) = &m.build.frontend_cmd {
+                    run_local_build_cmd(dir, cmd, format == OutputFormat::Json)?;
+                }
+                if let Some(cmd) = &m.build.wasm_cmd {
+                    run_local_build_cmd(dir, cmd, format == OutputFormat::Json)?;
+                }
+            }
+
+            if *create_if_missing {
+                let check = auth
+                    .api_json(
+                        reqwest::Method::GET,
+                        &format!("/api/v1/apps/{app_slug}"),
+                        None,
+                    )
+                    .await;
+                if check.is_err() {
+                    let api_prefix = manifest
+                        .as_ref()
+                        .map(|m| m.app.api_prefix.clone())
+                        .unwrap_or_else(|| "/api/".into());
+                    let app_name = manifest
+                        .as_ref()
+                        .and_then(|m| m.app.name.clone())
+                        .unwrap_or_else(|| app_slug.clone());
+                    let _ = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            "/api/v1/apps",
+                            Some(serde_json::json!({
+                                "slug": app_slug,
+                                "name": app_name,
+                                "api_prefix": api_prefix,
+                            })),
+                        )
+                        .await?;
+                }
+            }
+
+            let resolved_fe = frontend_dir.clone().or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.build.frontend_dir.as_ref())
+                    .map(|p| dir.join(p))
+            });
+            let resolved_wasm = wasm_file.clone().or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.build.wasm_file.as_ref())
+                    .map(|p| dir.join(p))
+            });
+            let resolved_mig = migration_file.clone().or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.build.migration_file.as_ref())
+                    .map(|p| dir.join(p))
+            });
+
+            let frontend_b64 = match resolved_fe {
+                Some(fe_path) if fe_path.is_dir() => {
+                    let archive = pack_dir_to_tar_gz(&fe_path)?;
+                    Some(BASE64_STD.encode(archive))
+                }
+                Some(fe_path) if frontend_dir.is_some() => {
+                    return Err(format!(
+                        "frontend directory '{}' does not exist",
+                        fe_path.display()
+                    ));
+                }
+                _ => None,
+            };
+
+            let wasm_b64 = match resolved_wasm {
+                Some(w_path) if w_path.is_file() => {
+                    let bytes = fs::read(&w_path)
+                        .map_err(|e| format!("read '{}': {e}", w_path.display()))?;
+                    Some(BASE64_STD.encode(bytes))
+                }
+                Some(w_path) if wasm_file.is_some() => {
+                    return Err(format!("WASM file '{}' does not exist", w_path.display()));
+                }
+                _ => None,
+            };
+
+            let migration_source = match resolved_mig {
+                Some(m_path) if m_path.is_file() => Some(
+                    fs::read_to_string(&m_path)
+                        .map_err(|e| format!("read '{}': {e}", m_path.display()))?,
+                ),
+                Some(m_path) if migration_file.is_some() => {
+                    return Err(format!(
+                        "migration file '{}' does not exist",
+                        m_path.display()
+                    ));
+                }
+                _ => None,
+            };
+
+            let res = auth
+                .api_json(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/apps/{app_slug}/revisions"),
+                    Some(serde_json::json!({
+                        "summary": summary,
+                        "frontend_tar_gz_b64": frontend_b64,
+                        "wasm_b64": wasm_b64,
+                        "migration_source": migration_source,
+                        "promote": promote,
+                        "ttl_hours": ttl_hours,
+                    })),
+                )
+                .await?;
+
+            let rev_seq = res
+                .pointer("/revision/seq")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let preview_url = res
+                .pointer("/revision/preview_url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let clone_mode = res
+                .pointer("/revision/clone_mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-");
+            let promoted = res["promoted"].as_bool().unwrap_or(false);
+            let human_msg = if promoted {
+                let active_url = res["active_url"].as_str().unwrap_or(preview_url);
+                format!(
+                    "deployed & promoted {app_slug} r{rev_seq}\n  production: {active_url}\n  preview:    {preview_url} (db clone: {clone_mode})"
+                )
+            } else {
+                format!(
+                    "deployed snapshot {app_slug} r{rev_seq}\n  preview:    {preview_url} (db clone: {clone_mode})\n  next:       cercis verify {app_slug} --revision {rev_seq} && cercis promote {app_slug} {rev_seq}"
+                )
+            };
+            print_output(format, &res, &human_msg);
+        }
+
+        Commands::Rev { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                RevCommand::List { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/revisions"),
+                            None,
+                        )
+                        .await?;
+                    let mut lines = Vec::new();
+                    if let Some(revs) = res["revisions"].as_array() {
+                        for r in revs {
+                            let seq = r["seq"].as_u64().unwrap_or(0);
+                            let st = r["status"].as_str().unwrap_or("-");
+                            let mode = r["clone_mode"].as_str().unwrap_or("-");
+                            let url = r["preview_url"].as_str().unwrap_or("-");
+                            let sum = r["summary"].as_str().unwrap_or("");
+                            lines.push(format!(
+                                "r{seq:<4} status={st:<9} cow={mode:<8} {url}  \"{sum}\""
+                            ));
+                        }
+                    }
+                    print_output(
+                        format,
+                        &res,
+                        &if lines.is_empty() {
+                            "no revisions".into()
+                        } else {
+                            lines.join("\n")
+                        },
+                    );
+                }
+                RevCommand::Info { slug, seq } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/revisions/{seq}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    );
+                }
+                RevCommand::Pin { slug, seq, unpin } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/revisions/{seq}/pin"),
+                            Some(serde_json::json!({ "pinned": !*unpin })),
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!(
+                            "{} {slug} r{seq}",
+                            if *unpin { "unpinned" } else { "pinned" }
+                        ),
+                    );
+                }
+                RevCommand::Delete { slug, seq } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::DELETE,
+                            &format!("/api/v1/apps/{slug}/revisions/{seq}"),
+                            None,
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("deleted preview revision {slug} r{seq} and reclaimed CoW DB"),
+                    );
+                }
+            }
+        }
+
+        Commands::Promote {
+            slug,
+            revision,
+            comment,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let res = auth
+                .api_json(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/apps/{slug}/promote"),
+                    Some(serde_json::json!({
+                        "revision_seq": revision,
+                        "comment": comment,
+                    })),
+                )
+                .await?;
+            if res["approval_required"].as_bool() == Some(true) {
+                let id = res
+                    .pointer("/approval/id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                print_output(
+                    format,
+                    &res,
+                    &format!("created approval request #{id} for {slug} r{revision}"),
+                );
+            } else {
+                let url = res["active_url"].as_str().unwrap_or("-");
+                print_output(
+                    format,
+                    &res,
+                    &format!("promoted {slug} r{revision} -> {url}"),
+                );
+            }
+        }
+
+        Commands::Rollback { slug } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let res = auth
+                .api_json(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/apps/{slug}/rollback"),
+                    Some(serde_json::json!({})),
+                )
+                .await?;
+            let seq = res
+                .pointer("/revision/seq")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            print_output(
+                format,
+                &res,
+                &format!("rolled back '{slug}' to active revision r{seq}"),
+            );
+        }
+
+        Commands::Verify {
+            slug,
+            revision,
+            path,
+            expect_status,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let health = auth
+                .api_json(reqwest::Method::GET, "/api/v1/health", None)
+                .await?;
+            let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
+            let virtual_host = match revision {
+                Some(seq) => format!("r{seq}--{slug}.{base_domain}"),
+                None => format!("{slug}.{base_domain}"),
+            };
+
+            let clean_path = if path.starts_with('/') {
+                path.clone()
+            } else {
+                format!("/{path}")
+            };
+            // If `server_url` is a loopback IP/localhost dev address without DNS wildcard resolution,
+            // connect directly to `server_url` with `x-cercis-host: <virtual_host>`; otherwise probe the real URL!
+            let is_local_dev =
+                auth.server_url.contains("127.0.0.1") || auth.server_url.contains("localhost");
+            let probe_url = if is_local_dev {
+                format!("{}{clean_path}", auth.server_url)
+            } else {
+                let scheme = if auth.server_url.starts_with("https://") {
+                    "https"
+                } else {
+                    "http"
+                };
+                format!("{scheme}://{virtual_host}{clean_path}")
+            };
+
+            let started = Instant::now();
+            let mut req = auth.http.get(&probe_url);
+            if is_local_dev {
+                req = req.header("x-cercis-host", &virtual_host);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("verification HTTP request failed: {e}"))?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let actual_status = resp.status().as_u16();
+            let served_rev = resp
+                .headers()
+                .get("x-cercis-revision")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_owned();
+            let body_preview: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect();
+
+            let logs_path = match revision {
+                Some(seq) => format!("/api/v1/apps/{slug}/logs?revision={seq}&limit=5"),
+                None => format!("/api/v1/apps/{slug}/logs?limit=5"),
+            };
+            let recent_logs = auth
+                .api_json(reqwest::Method::GET, &logs_path, None)
+                .await
+                .ok()
+                .and_then(|v| v.get("logs").cloned())
+                .unwrap_or_else(|| serde_json::json!([]));
+
+            let passed = actual_status == *expect_status;
+            let report = serde_json::json!({
+                "ok": passed,
+                "slug": slug,
+                "virtual_host": virtual_host,
+                "path": clean_path,
+                "expected_status": expect_status,
+                "actual_status": actual_status,
+                "served_revision": served_rev,
+                "latency_ms": elapsed_ms,
+                "body_preview": body_preview,
+                "recent_logs": recent_logs,
+            });
+            if !passed {
+                return Err(format!(
+                    "verification failed for {virtual_host}{clean_path}: expected HTTP {expect_status}, got {actual_status} ({body_preview})"
+                ));
+            }
+            print_output(
+                format,
+                &report,
+                &format!(
+                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms)"
+                ),
+            );
+        }
+
+        Commands::Logs {
+            slug,
+            revision,
+            limit,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let url = match revision {
+                Some(seq) => format!("/api/v1/apps/{slug}/logs?revision={seq}&limit={limit}"),
+                None => format!("/api/v1/apps/{slug}/logs?limit={limit}"),
+            };
+            let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
+            let mut lines = Vec::new();
+            if let Some(entries) = res["logs"].as_array() {
+                for e in entries {
+                    let rev = e["revision_seq"].as_u64().unwrap_or(0);
+                    let m = e["method"].as_str().unwrap_or("-");
+                    let p = e["path"].as_str().unwrap_or("-");
+                    let s = e["status"].as_u64().unwrap_or(0);
+                    let d = e["duration_ms"].as_u64().unwrap_or(0);
+                    let err = e["stderr"].as_str().unwrap_or("").trim();
+                    if err.is_empty() {
+                        lines.push(format!("[r{rev}] {m} {p} -> {s} ({d}ms)"));
+                    } else {
+                        lines.push(format!("[r{rev}] {m} {p} -> {s} ({d}ms)\n  stderr: {err}"));
+                    }
+                }
+            }
+            print_output(
+                format,
+                &res,
+                &if lines.is_empty() {
+                    "no runtime logs".into()
+                } else {
+                    lines.join("\n")
+                },
+            );
+        }
+
+        Commands::Approvals { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                ApprovalCommand::List => {
+                    let res = auth
+                        .api_json(reqwest::Method::GET, "/api/v1/approvals", None)
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    );
+                }
+                ApprovalCommand::Approve { id, comment } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/approvals/{id}/decide"),
+                            Some(serde_json::json!({ "approve": true, "comment": comment })),
+                        )
+                        .await?;
+                    print_output(format, &res, &format!("approved request #{id}"));
+                }
+                ApprovalCommand::Reject { id, comment } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/approvals/{id}/decide"),
+                            Some(serde_json::json!({ "approve": false, "comment": comment })),
+                        )
+                        .await?;
+                    print_output(format, &res, &format!("rejected request #{id}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_output(format: OutputFormat, json_val: &serde_json::Value, human_text: &str) {
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string(json_val).unwrap_or_default());
+        }
+        OutputFormat::Human => {
+            println!("{human_text}");
+        }
+    }
+}
+
+fn detect_machine_label() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| {
+            ProcessCommand::new("hostname")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        })
+        .unwrap_or_else(|_| "local-machine".into())
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = ProcessCommand::new("open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = ProcessCommand::new("xdg-open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn run_local_build_cmd(dir: &Path, cmd: &str, quiet_stdout: bool) -> Result<(), String> {
+    if !quiet_stdout {
+        eprintln!("running build: {cmd}");
+    }
+    let status = ProcessCommand::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .stdout(if quiet_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("spawn build command '{cmd}': {e}"))?;
+    if !status.success() {
+        return Err(format!("build command failed ({status}): {cmd}"));
+    }
+    Ok(())
+}
+
+fn pack_dir_to_tar_gz(root: &Path) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let enc = GzEncoder::new(&mut out, Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        append_dir_filtered(&mut tar, root, root)?;
+        let enc = tar.into_inner().map_err(|e| format!("finish tar: {e}"))?;
+        enc.finish().map_err(|e| format!("finish gzip: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn append_dir_filtered<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    base: &Path,
+    current: &Path,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(current)
+        .map_err(|e| format!("read dir '{}': {e}", current.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(base).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            append_dir_filtered(tar, base, &path)?;
+        } else if meta.is_file() {
+            tar.append_path_with_name(&path, rel)
+                .map_err(|e| format!("pack '{}': {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}

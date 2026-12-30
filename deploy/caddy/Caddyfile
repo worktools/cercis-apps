@@ -1,0 +1,11 @@
+apps.topix.im, *.apps.topix.im {
+    tls /etc/cercis/tls/fullchain.pem /etc/cercis/tls/privkey.pem
+
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:7900 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
