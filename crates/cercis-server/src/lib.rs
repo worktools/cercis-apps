@@ -4036,16 +4036,20 @@ fn tenant_error_response(
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let html = format!(
-        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#F44E5C">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='40 22 464 464'%3E%3Cdefs%3E%3Cmask id='m'%3E%3Crect width='600' height='600' fill='white'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='black' stroke='black' stroke-width='36'/%3E%3C/mask%3E%3C/defs%3E%3Cpath d='M346 72C272 58 178 72 136 108C100 138 76 226 68 286C62 326 86 348 144 344C198 340 246 324 292 296C242 300 188 304 148 298C118 294 114 278 120 244C130 188 152 138 182 118C216 96 282 84 346 72Z' fill='%23F44E5C' mask='url(%23m)'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='%237B8CFF'/%3E%3Cpath d='M442 28C458 76 458 76 506 92C458 108 458 108 442 156C426 108 426 108 378 92C426 76 426 76 442 28Z' fill='%23FACC15'/%3E%3C/svg%3E" type="image/svg+xml">
 <title>{zh_title} · Cercis Apps</title>
-<style>body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
-.card{{max-width:460px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 4px 20px rgba(15,23,42,.05)}}
-h2{{margin:0 0 8px;font-size:19px}} p{{margin:0 0 12px;color:#475569;font-size:14px;line-height:1.5}}
-code{{background:#f1f5f9;padding:2px 6px;border-radius:6px;font-size:12px}}
-.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px;font-weight:600;margin-right:8px}}
-.sec{{background:#f1f5f9;color:#0f172a;border:none;cursor:pointer;padding:8px 12px;border-radius:8px;font-size:13px}}</style></head>
+<style>body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:radial-gradient(circle at 88% 8%,rgba(123,140,255,.12),transparent 36%),#f8fafd;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
+.card{{max-width:480px;width:100%;background:#fff;border:1px solid #e4eaf3;border-radius:18px;padding:26px;box-shadow:0 8px 30px rgba(15,23,42,.06);position:relative;overflow:hidden}}
+.card::before{{content:"";position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#f44e5c,#7b8cff)}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:10px}}
+h2{{margin:0;font-size:20px}} p{{margin:0 0 12px;color:#475569;font-size:14px;line-height:1.55}}
+code{{background:#eef2ff;color:#4f46e5;padding:2px 6px;border-radius:6px;font-size:12px}}
+.btn{{display:inline-block;padding:9px 15px;border-radius:10px;background:#f44e5c;color:#fff;text-decoration:none;font-size:13px;font-weight:600;margin-right:8px}}
+.btn:hover{{background:#e13b4b}}
+.sec{{background:#f1f5f9;color:#0f172a;border:none;cursor:pointer;padding:9px 13px;border-radius:10px;font-size:13px}}</style></head>
 <body><div class="card">
-  <h2>{zh_title}</h2>
+  <div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="44 28 456 456" width="32" height="32" aria-hidden="true"><defs><mask id="em" maskUnits="userSpaceOnUse" x="-60" y="-60" width="660" height="660"><rect x="-60" y="-60" width="660" height="660" fill="white"/><path d="M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M346 72C272 58 178 72 136 108C100 138 76 226 68 286C62 326 86 348 144 344C198 340 246 324 292 296C242 300 188 304 148 298C118 294 114 278 120 244C130 188 152 138 182 118C216 96 282 84 346 72Z" fill="#F44E5C" mask="url(#em)"/><path d="M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z" fill="#7B8CFF"/><path d="M442 36C455 79 455 79 498 92C455 105 455 105 442 148C429 105 429 105 386 92C429 79 429 79 442 36Z" transform="rotate(12 442 92)" fill="#FACC15"/></svg><h2>{zh_title}</h2></div>
   <p>{escaped_msg}</p>
   <p>排障追踪 ID：<code id="rid">{request_id}</code></p>
   <p style="font-size:12px;color:#64748b">开发者排查命令：<code>cercis doctor {slug}</code> 或 <code>cercis logs {slug} --request-id {request_id}</code></p>
@@ -4053,7 +4057,7 @@ code{{background:#f1f5f9;padding:2px 6px;border-radius:6px;font-size:12px}}
     <a class="btn" href="{console_url}">打开管理控制台</a>
     <button class="sec" onclick="navigator.clipboard&&navigator.clipboard.writeText('cercis logs {slug} --request-id {request_id}');this.textContent='已复制排查命令'">复制排查命令</button>
   </div>
-</div></body></html>"#
+</div></body></html>"##
     );
     (status, [("x-cercis-request-id", request_id)], Html(html)).into_response()
 }

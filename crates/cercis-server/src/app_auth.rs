@@ -631,23 +631,36 @@ fn render_hosted_auth_ui(app_name: &str, slug: &str, allow_signup: bool) -> Stri
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F44E5C" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='40 22 464 464'%3E%3Cdefs%3E%3Cmask id='m'%3E%3Crect width='600' height='600' fill='white'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='black' stroke='black' stroke-width='36'/%3E%3C/mask%3E%3C/defs%3E%3Cpath d='M346 72C272 58 178 72 136 108C100 138 76 226 68 286C62 326 86 348 144 344C198 340 246 324 292 296C242 300 188 304 148 298C118 294 114 278 120 244C130 188 152 138 182 118C216 96 282 84 346 72Z' fill='%23F44E5C' mask='url(%23m)'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='%237B8CFF'/%3E%3Cpath d='M442 28C458 76 458 76 506 92C458 108 458 108 442 156C426 108 426 108 378 92C426 76 426 76 442 28Z' fill='%23FACC15'/%3E%3C/svg%3E" type="image/svg+xml" />
   <title>{escaped_name} · Cercis App 登录</title>
   <style>
-    body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
-    .card{{width:100%;max-width:390px;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 4px 20px rgba(15,23,42,.05)}}
-    h2{{margin:0 0 6px;font-size:20px}} .sub{{margin:0 0 18px;color:#64748b;font-size:13px}}
-    input{{width:100%;box-sizing:border-box;padding:10px 12px;margin:0 0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px}}
-    button{{width:100%;padding:10px 14px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:6px}}
-    button.sec{{background:#f1f5f9;color:#0f172a}}
-    .err{{color:#b91c1c;font-size:13px;min-height:18px;margin:4px 0}}
+    :root{{--bg:#f8fafd;--card:#fff;--border:#e4eaf3;--ink:#0f172a;--muted:#64748b;--coral:#f44e5c;--coral-hover:#e13b4b;--blue:#7b8cff;--blue-ink:#4f46e5;--blue-soft:#eef2ff}}
+    *{{box-sizing:border-box}}
+    body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;background:radial-gradient(circle at 88% 8%,rgba(123,140,255,.12),transparent 36%),radial-gradient(circle at 12% 92%,rgba(244,78,92,.10),transparent 36%),var(--bg);color:var(--ink);display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
+    .card{{width:100%;max-width:400px;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:26px;box-shadow:0 8px 30px rgba(15,23,42,.06);position:relative;overflow:hidden}}
+    .card::before{{content:"";position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,var(--coral),var(--blue))}}
+    .brand{{display:flex;align-items:center;gap:12px;margin-bottom:8px}}
+    .brand svg{{flex:none}}
+    h2{{margin:0;font-size:20px;letter-spacing:-0.01em}} .sub{{margin:0 0 18px;color:var(--muted);font-size:13px}}
+    code{{background:var(--blue-soft);color:var(--blue-ink);padding:2px 6px;border-radius:6px;font-size:12px}}
+    input{{width:100%;padding:10px 12px;margin:0 0 10px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s}}
+    input:focus{{border-color:var(--blue);box-shadow:0 0 0 3px rgba(123,140,255,.2)}}
+    button{{width:100%;padding:10px 14px;border:none;border-radius:10px;background:var(--coral);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:6px;transition:background .15s}}
+    button:hover{{background:var(--coral-hover)}}
+    button.sec{{background:#f1f5f9;color:var(--ink)}} button.sec:hover{{background:#e2e8f0}}
+    .err{{color:#be123c;font-size:13px;min-height:18px;margin:4px 0}}
     #qr-box{{text-align:center;margin-top:14px;display:none}}
-    #qr-box svg{{max-width:210px;height:auto;border:1px solid #e2e8f0;border-radius:10px;padding:8px}}
+    #qr-box svg{{max-width:210px;height:auto;border:1px solid var(--border);border-radius:12px;padding:8px}}
     #scan-video{{width:100%;border-radius:10px;margin-top:10px;display:none}}
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>{escaped_name}</h2>
+    <div class="brand">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="44 28 456 456" width="32" height="32" aria-hidden="true"><defs><mask id="cm" maskUnits="userSpaceOnUse" x="-60" y="-60" width="660" height="660"><rect x="-60" y="-60" width="660" height="660" fill="white"/><path d="M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M346 72C272 58 178 72 136 108C100 138 76 226 68 286C62 326 86 348 144 344C198 340 246 324 292 296C242 300 188 304 148 298C118 294 114 278 120 244C130 188 152 138 182 118C216 96 282 84 346 72Z" fill="#F44E5C" mask="url(#cm)"/><path d="M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z" fill="#7B8CFF"/><path d="M442 36C455 79 455 79 498 92C455 105 455 105 442 148C429 105 429 105 386 92C429 79 429 79 442 36Z" transform="rotate(12 442 92)" fill="#FACC15"/></svg>
+      <h2>{escaped_name}</h2>
+    </div>
     <p class="sub">应用独立账号体系（<code>{slug}</code> · <code>/_cercis/auth</code>）</p>
     <div id="logged-in-panel" style="display:none">
       <p style="font-size:14px;margin:0 0 10px">当前已登录：<strong id="cur-user"></strong></p>
