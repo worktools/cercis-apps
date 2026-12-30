@@ -1,8 +1,9 @@
 //! Core domain models, slug/host routing rules, RBAC, AEAD secret sealing,
-//! password hashing, and `cercis.toml` manifest parsing for `cercis-apps`.
+//! password hashing, and `cercis.cirru` (Cirru EDN) / `cercis.toml` manifest parsing.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
@@ -10,6 +11,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
+use cirru_edn::Edn;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -536,6 +538,218 @@ impl CercisManifest {
         validate_app_slug(&manifest.app.slug)?;
         Ok(manifest)
     }
+
+    /// Parse a `cercis.cirru` manifest written in Cirru EDN (accepts kebab-case and snake_case keys).
+    pub fn parse_cirru_edn(source: &str) -> Result<Self> {
+        let root = cirru_edn::parse(source)
+            .map_err(|err| CercisError::bad_request(format!("invalid cercis.cirru: {err}")))?;
+        let app_edn = edn_map_get(&root, &["app"])
+            .ok_or_else(|| CercisError::bad_request("invalid cercis.cirru: missing :app map"))?;
+        let slug = edn_opt_string(app_edn, &["slug"])?
+            .ok_or_else(|| CercisError::bad_request("invalid cercis.cirru: missing :app/:slug"))?;
+        validate_app_slug(&slug)?;
+        let app = ManifestAppSection {
+            slug,
+            name: edn_opt_string(app_edn, &["name"])?,
+            api_prefix: edn_opt_string(app_edn, &["api-prefix", "api_prefix"])?
+                .unwrap_or_else(default_api_prefix),
+        };
+
+        let build = if let Some(b) = edn_map_get(&root, &["build"]) {
+            ManifestBuildSection {
+                frontend_cmd: edn_opt_string(b, &["frontend-cmd", "frontend_cmd"])?,
+                frontend_dir: edn_opt_string(b, &["frontend-dir", "frontend_dir"])?,
+                wasm_cmd: edn_opt_string(b, &["wasm-cmd", "wasm_cmd"])?,
+                wasm_file: edn_opt_string(b, &["wasm-file", "wasm_file"])?,
+                migrations_dir: edn_opt_string(b, &["migrations-dir", "migrations_dir"])?,
+                migration_file: edn_opt_string(b, &["migration-file", "migration_file"])?,
+            }
+        } else {
+            ManifestBuildSection::default()
+        };
+
+        let test = if let Some(t) = edn_map_get(&root, &["test"]) {
+            let expect_status = match edn_map_get(t, &["expect-status", "expect_status"]) {
+                Some(Edn::Number(n)) if *n >= 100.0 && *n <= 599.0 && n.fract() == 0.0 => {
+                    Some(*n as u16)
+                }
+                Some(Edn::Nil) | None => None,
+                Some(other) => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :expect-status must be an HTTP status integer, got {other}"
+                    )));
+                }
+            };
+            ManifestTestSection {
+                local_cmd: edn_opt_string(t, &["local-cmd", "local_cmd"])?,
+                health_path: edn_opt_string(t, &["health-path", "health_path"])?,
+                expect_status,
+                smoke_cmd: edn_opt_string(t, &["smoke-cmd", "smoke_cmd"])?,
+            }
+        } else {
+            ManifestTestSection::default()
+        };
+
+        let runtime = if let Some(r) = edn_map_get(&root, &["runtime"]) {
+            let allowed_egress_origins = match edn_map_get(
+                r,
+                &["allowed-egress-origins", "allowed_egress_origins"],
+            ) {
+                Some(Edn::List(list)) => {
+                    let mut out = Vec::with_capacity(list.len());
+                    for item in list.iter() {
+                        match item {
+                            Edn::Str(s) => out.push(s.to_string()),
+                            other => {
+                                return Err(CercisError::bad_request(format!(
+                                    "invalid cercis.cirru: :allowed-egress-origins expects strings, got {other}"
+                                )));
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(Edn::Nil) | None => Vec::new(),
+                Some(other) => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :allowed-egress-origins expects a list, got {other}"
+                    )));
+                }
+            };
+            ManifestRuntimeSection {
+                allowed_egress_origins,
+            }
+        } else {
+            ManifestRuntimeSection::default()
+        };
+
+        Ok(Self {
+            app,
+            build,
+            test,
+            runtime,
+        })
+    }
+
+    /// Format this manifest as idiomatic kebab-case Cirru EDN (`cercis.cirru`).
+    pub fn to_cirru_edn(&self) -> Result<String> {
+        let mut app_entries = vec![(Edn::tag("slug"), Edn::str(self.app.slug.as_str()))];
+        if let Some(name) = &self.app.name {
+            app_entries.push((Edn::tag("name"), Edn::str(name.as_str())));
+        }
+        app_entries.push((
+            Edn::tag("api-prefix"),
+            Edn::str(self.app.api_prefix.as_str()),
+        ));
+
+        let mut build_entries = Vec::new();
+        if let Some(v) = &self.build.frontend_cmd {
+            build_entries.push((Edn::tag("frontend-cmd"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.build.frontend_dir {
+            build_entries.push((Edn::tag("frontend-dir"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.build.wasm_cmd {
+            build_entries.push((Edn::tag("wasm-cmd"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.build.wasm_file {
+            build_entries.push((Edn::tag("wasm-file"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.build.migrations_dir {
+            build_entries.push((Edn::tag("migrations-dir"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.build.migration_file {
+            build_entries.push((Edn::tag("migration-file"), Edn::str(v.as_str())));
+        }
+
+        let mut test_entries = Vec::new();
+        if let Some(v) = &self.test.local_cmd {
+            test_entries.push((Edn::tag("local-cmd"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.test.health_path {
+            test_entries.push((Edn::tag("health-path"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = self.test.expect_status {
+            test_entries.push((Edn::tag("expect-status"), Edn::Number(f64::from(v))));
+        }
+        if let Some(v) = &self.test.smoke_cmd {
+            test_entries.push((Edn::tag("smoke-cmd"), Edn::str(v.as_str())));
+        }
+
+        let egress_list: Vec<Edn> = self
+            .runtime
+            .allowed_egress_origins
+            .iter()
+            .map(|s| Edn::str(s.as_str()))
+            .collect();
+        let runtime_entries = vec![(
+            Edn::tag("allowed-egress-origins"),
+            Edn::List(egress_list.into()),
+        )];
+
+        let root = Edn::map_from_iter([
+            (Edn::tag("app"), Edn::map_from_iter(app_entries)),
+            (Edn::tag("build"), Edn::map_from_iter(build_entries)),
+            (Edn::tag("test"), Edn::map_from_iter(test_entries)),
+            (Edn::tag("runtime"), Edn::map_from_iter(runtime_entries)),
+        ]);
+
+        cirru_edn::format(&root, true)
+            .map_err(|err| CercisError::internal(format!("format cercis.cirru: {err}")))
+    }
+
+    /// Discover and parse a project manifest from `dir`.
+    /// Prefers `cercis.cirru` (Cirru EDN), falls back to `cercis.toml`, and errors if both exist.
+    pub fn load_from_dir(dir: &Path) -> Result<Option<(PathBuf, Self)>> {
+        let cirru_path = dir.join("cercis.cirru");
+        let toml_path = dir.join("cercis.toml");
+        match (cirru_path.is_file(), toml_path.is_file()) {
+            (true, true) => Err(CercisError::bad_request(format!(
+                "both '{}' and '{}' exist; keep only one manifest file",
+                cirru_path.display(),
+                toml_path.display()
+            ))),
+            (true, false) => {
+                let raw = std::fs::read_to_string(&cirru_path).map_err(|e| {
+                    CercisError::bad_request(format!("read '{}': {e}", cirru_path.display()))
+                })?;
+                Ok(Some((cirru_path, Self::parse_cirru_edn(&raw)?)))
+            }
+            (false, true) => {
+                let raw = std::fs::read_to_string(&toml_path).map_err(|e| {
+                    CercisError::bad_request(format!("read '{}': {e}", toml_path.display()))
+                })?;
+                Ok(Some((toml_path, Self::parse_toml(&raw)?)))
+            }
+            (false, false) => Ok(None),
+        }
+    }
+}
+
+fn edn_map_get<'a>(edn: &'a Edn, keys: &[&str]) -> Option<&'a Edn> {
+    let Edn::Map(map) = edn else {
+        return None;
+    };
+    for key in keys {
+        if let Some(v) = map.get(&Edn::tag(*key)) {
+            return Some(v);
+        }
+        if let Some(v) = map.get(&Edn::str(*key)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn edn_opt_string(edn: &Edn, keys: &[&str]) -> Result<Option<String>> {
+    match edn_map_get(edn, keys) {
+        None | Some(Edn::Nil) => Ok(None),
+        Some(Edn::Str(s)) => Ok(Some(s.to_string())),
+        Some(other) => Err(CercisError::bad_request(format!(
+            "invalid cercis.cirru: key :{} expects string, got {other}",
+            keys[0]
+        ))),
+    }
 }
 
 /// Hash a plaintext password with Argon2id.
@@ -739,5 +953,63 @@ mod tests {
         let hash = hash_password("correct-horse-battery").unwrap();
         assert!(verify_password("correct-horse-battery", &hash));
         assert!(!verify_password("wrong-password", &hash));
+    }
+
+    #[test]
+    fn manifest_supports_cirru_edn_primary_and_toml_fallback() {
+        let cirru_src = r#"
+{}
+  :app $ {}
+    :slug |notes
+    :name "|Calcit Full-Stack Notes"
+    :api-prefix |/api/
+  :build $ {}
+    :frontend-cmd "|calcit calcit.cirru --entry web js && npx vite build"
+    :frontend-dir |dist
+    :wasm-cmd "|calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
+    :wasm-file |build/program.wasm
+    :migrations-dir |migrations
+  :test $ {}
+    :local-cmd "|calcit calcit.cirru check"
+    :health-path |/api/health
+    :expect-status 200
+  :runtime $ {}
+    :allowed-egress-origins $ [] |https://api.example.com
+"#;
+        let parsed = CercisManifest::parse_cirru_edn(cirru_src).unwrap();
+        assert_eq!(parsed.app.slug, "notes");
+        assert_eq!(parsed.app.name.as_deref(), Some("Calcit Full-Stack Notes"));
+        assert_eq!(parsed.build.migrations_dir.as_deref(), Some("migrations"));
+        assert_eq!(parsed.test.health_path.as_deref(), Some("/api/health"));
+        assert_eq!(parsed.test.expect_status, Some(200));
+        assert_eq!(
+            parsed.runtime.allowed_egress_origins,
+            vec!["https://api.example.com".to_owned()]
+        );
+
+        // Round-trip via `to_cirru_edn`.
+        let formatted = parsed.to_cirru_edn().unwrap();
+        let reparsed = CercisManifest::parse_cirru_edn(&formatted).unwrap();
+        assert_eq!(reparsed.app.slug, "notes");
+        assert_eq!(reparsed.test.expect_status, Some(200));
+
+        // Directory discovery: prefers cercis.cirru, falls back to cercis.toml, errors on both.
+        let base = std::env::temp_dir().join(format!("cercis-manifest-test-{}", now_ms()));
+        std::fs::create_dir_all(&base).unwrap();
+        let toml_path = base.join("cercis.toml");
+        std::fs::write(&toml_path, "[app]\nslug = \"fallback-app\"\n").unwrap();
+        let (path1, m1) = CercisManifest::load_from_dir(&base).unwrap().unwrap();
+        assert_eq!(path1, toml_path);
+        assert_eq!(m1.app.slug, "fallback-app");
+
+        let cirru_path = base.join("cercis.cirru");
+        std::fs::write(&cirru_path, &formatted).unwrap();
+        assert!(CercisManifest::load_from_dir(&base).is_err());
+
+        std::fs::remove_file(&toml_path).unwrap();
+        let (path2, m2) = CercisManifest::load_from_dir(&base).unwrap().unwrap();
+        assert_eq!(path2, cirru_path);
+        assert_eq!(m2.app.slug, "notes");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

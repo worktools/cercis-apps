@@ -13,9 +13,9 @@
 4. **全链路 Scale-to-0**：
    - **WASI 后端**：上传时由 Wasmtime AOT 预编译为 `.cwasm`，请求到达毫秒级冷启，空闲超时自动从内存卸载。
    - **数据库**：`unionid server --db-dir` 按需懒加载单文件 `.redb`，空闲自动关闭释放内存与文件锁。
-5. **DNSPod 友好的单层泛域名路由**：仅需 `apps.<domain>` 与 `*.apps.<domain>` 两条 A 记录与一张单层泛域名证书，即可承载控制台、无限应用与无限预览分支，与根域既有子域零冲突。
-6. **多用户、项目级 RBAC 与审批扩展点**：内置用户注册/登录（首用户自动成为 `Admin`）、应用成员角色（`Owner` / `Maintainer` / `Viewer`）、Personal Access Token、审计日志与发布审批流。
-7. **Respo + Calcit 原生体验**：管理控制台基于 `Respo` + `Respo-UI` + `Respo-WebMCP` 构建；官方示例 `examples/calcit-fullstack-notes` 展示**单一 `calcit.cirru` 双入口（`:web` + `:http`）**共享前后端强类型数据模型。
+5. **DNSPod 友好的单层泛域名路由**：配置 `cercis.<domain>`、`apps.<domain>` 与 `*.apps.<domain>` 三条 A 记录及单张证书，即可同时提供双控制台入口与无限应用/CoW 预览分支，与根域既有子域零冲突。
+6. **多用户、项目级 RBAC、验证门禁与审批扩展点**：内置用户注册/登录（首用户自动成为 `Admin`）、应用成员角色（`Owner` / `Maintainer` / `Viewer`）、Personal Access Token、审计日志、有序增量 `_cercis_migrations` 账本、`--require-verified` 发布门禁与审批流。
+7. **Respo + Calcit 原生体验**：管理控制台基于 `Respo` + `Respo-UI` + `Respo-WebMCP` 构建；项目清单优先使用 Cirru EDN（`cercis.cirru`）并兼容 `cercis.toml`；官方示例 `examples/calcit-fullstack-notes` 展示**单一 `calcit.cirru` 双入口（`:web` + `:http`）**共享前后端强类型数据模型。
 
 ## 架构与部署文档
 

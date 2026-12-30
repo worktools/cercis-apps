@@ -10,7 +10,10 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
-use cercis_core::{AppMemberRole, CercisManifest, MigrationScript};
+use cercis_core::{
+    AppMemberRole, CercisManifest, ManifestAppSection, ManifestBuildSection,
+    ManifestRuntimeSection, ManifestTestSection, MigrationScript,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -22,6 +25,12 @@ use tokio::net::TcpListener;
 enum OutputFormat {
     Human,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ManifestFormatArg {
+    Cirru,
+    Toml,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -96,12 +105,15 @@ enum Commands {
     Whoami,
     /// Remove the stored token for the selected profile.
     Logout,
-    /// Initialize a `cercis.toml` manifest in a local project directory.
+    /// Initialize a `cercis.cirru` (default) or `cercis.toml` manifest in a local project directory.
     Init {
         #[arg(default_value = ".")]
         dir: PathBuf,
         #[arg(long)]
         slug: Option<String>,
+        /// Manifest file format (`cirru` writes `cercis.cirru`, `toml` writes `cercis.toml`).
+        #[arg(long, value_enum, default_value = "cirru")]
+        manifest_format: ManifestFormatArg,
     },
     /// Manage applications.
     App {
@@ -703,7 +715,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
         }
 
-        Commands::Init { dir, slug } => {
+        Commands::Init {
+            dir,
+            slug,
+            manifest_format,
+        } => {
             fs::create_dir_all(dir).map_err(|e| format!("create '{}': {e}", dir.display()))?;
             let inferred_slug = slug.clone().unwrap_or_else(|| {
                 dir.canonicalize()
@@ -713,12 +729,51 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .to_ascii_lowercase()
             });
             cercis_core::validate_app_slug(&inferred_slug).map_err(|e| e.to_string())?;
-            let manifest_path = dir.join("cercis.toml");
-            if manifest_path.exists() {
-                return Err(format!("'{}' already exists", manifest_path.display()));
+            let cirru_path = dir.join("cercis.cirru");
+            let toml_path = dir.join("cercis.toml");
+            if cirru_path.exists() || toml_path.exists() {
+                return Err(format!(
+                    "manifest already exists in '{}' (cercis.cirru or cercis.toml)",
+                    dir.display()
+                ));
             }
-            let template = format!(
-                r#"[app]
+            let (manifest_path, content) = match manifest_format {
+                ManifestFormatArg::Cirru => {
+                    let manifest = CercisManifest {
+                        app: ManifestAppSection {
+                            slug: inferred_slug.clone(),
+                            name: Some(inferred_slug.clone()),
+                            api_prefix: "/api/".into(),
+                        },
+                        build: ManifestBuildSection {
+                            frontend_cmd: Some(
+                                "calcit calcit.cirru --entry web js && npx vite build".into(),
+                            ),
+                            frontend_dir: Some("dist".into()),
+                            wasm_cmd: Some(
+                                "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm".into(),
+                            ),
+                            wasm_file: Some("build/program.wasm".into()),
+                            migrations_dir: Some("migrations".into()),
+                            migration_file: None,
+                        },
+                        test: ManifestTestSection {
+                            local_cmd: Some("calcit calcit.cirru --check-only".into()),
+                            health_path: Some("/api/health".into()),
+                            expect_status: Some(200),
+                            smoke_cmd: None,
+                        },
+                        runtime: ManifestRuntimeSection::default(),
+                    };
+                    (
+                        cirru_path,
+                        manifest.to_cirru_edn().map_err(|e| e.to_string())?,
+                    )
+                }
+                ManifestFormatArg::Toml => (
+                    toml_path,
+                    format!(
+                        r#"[app]
 slug = "{inferred_slug}"
 name = "{inferred_slug}"
 api_prefix = "/api/"
@@ -731,15 +786,17 @@ wasm_file = "build/program.wasm"
 migrations_dir = "migrations"
 
 [test]
-local_cmd = "calcit calcit.cirru test"
+local_cmd = "calcit calcit.cirru --check-only"
 health_path = "/api/health"
 expect_status = 200
 
 [runtime]
 allowed_egress_origins = []
 "#
-            );
-            fs::write(&manifest_path, template)
+                    ),
+                ),
+            };
+            fs::write(&manifest_path, content)
                 .map_err(|e| format!("write '{}': {e}", manifest_path.display()))?;
             print_output(
                 format,
@@ -934,19 +991,14 @@ allowed_egress_origins = []
             ttl_hours,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-            let manifest_path = dir.join("cercis.toml");
-            let manifest = if manifest_path.is_file() {
-                let raw = fs::read_to_string(&manifest_path)
-                    .map_err(|e| format!("read '{}': {e}", manifest_path.display()))?;
-                Some(CercisManifest::parse_toml(&raw).map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
+            let manifest = CercisManifest::load_from_dir(dir)
+                .map_err(|e| e.to_string())?
+                .map(|(_, m)| m);
 
             let app_slug = slug
                 .clone()
                 .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
-                .ok_or("missing app slug: pass --slug <slug> or add cercis.toml")?;
+                .ok_or("missing app slug: pass --slug <slug> or add cercis.cirru / cercis.toml")?;
 
             if !*skip_test
                 && let Some(m) = &manifest
@@ -1266,14 +1318,9 @@ allowed_egress_origins = []
             smoke_cmd,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-            let manifest_path = dir.join("cercis.toml");
-            let manifest = if manifest_path.is_file() {
-                let raw = fs::read_to_string(&manifest_path)
-                    .map_err(|e| format!("read '{}': {e}", manifest_path.display()))?;
-                Some(CercisManifest::parse_toml(&raw).map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
+            let manifest = CercisManifest::load_from_dir(dir)
+                .map_err(|e| e.to_string())?
+                .map(|(_, m)| m);
 
             let effective_path = path
                 .clone()
