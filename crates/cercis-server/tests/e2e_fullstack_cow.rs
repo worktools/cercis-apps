@@ -14,8 +14,9 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use cercis_core::cos::{hmac_sha1_hex, sha1_hex};
 use cercis_server::{ServerConfig, ServerState, build_router};
 use tokio::net::TcpListener;
 
@@ -213,6 +214,7 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
         public_scheme: "http".into(),
         public_port: Some(port),
         data_dir: tmp.path().join("cercis-data"),
+        config_file: None,
         web_dist_dir: None,
         master_secret: "test-master-secret-key-at-least-16-chars".into(),
         allow_open_registration: false,
@@ -601,6 +603,241 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     assert!(fs_dir.join("migrations/001_init.unid").is_file());
     assert!(fs_dir.join("tests/01-notes-crud.cirru").is_file());
 
+    // 6. Verify Tencent COS (`/cercis/`) presign + CLI upload + `cercis deploy` CDN offload + HTML asset rewrite!
+    // 6a. Before filling secrets in `config.cirru`, `cercis cdn status` shows `ready == false` and default `tiye-cn-1306748783`.
+    let cdn_before = run_cli(&["cdn", "status"]);
+    assert_eq!(cdn_before["ready"], false);
+    assert_eq!(cdn_before["bucket"], "tiye-cn-1306748783");
+    assert_eq!(cdn_before["prefix"], "cercis/");
+    assert_eq!(cdn_before["subaccount"], "100057088201(cercis)");
+    let cfg_file_path = PathBuf::from(cdn_before["config_file"].as_str().unwrap());
+    assert!(
+        cfg_file_path.is_file(),
+        "server should auto-seed config.cirru"
+    );
+
+    // 6b. Spin up a real signature-verifying Mock Tencent COS v5 server enforcing `/cercis/` sub-account policy!
+    type MockCosObjectMap = BTreeMap<String, (String, Vec<u8>)>;
+    #[derive(Clone)]
+    struct MockCosBucket {
+        secret_id: String,
+        secret_key: String,
+        objects: Arc<Mutex<MockCosObjectMap>>,
+    }
+    let cos_objects = Arc::new(Mutex::new(MockCosObjectMap::new()));
+    let mock_cos = MockCosBucket {
+        secret_id: "AKID_SUB_100057088201".into(),
+        secret_key: "COS_SECRET_KEY_SUB_CERCIS_999".into(),
+        objects: Arc::clone(&cos_objects),
+    };
+    let cos_app = Router::new()
+        .route(
+            "/{*object_key}",
+            put(
+                |State(cos): State<MockCosBucket>,
+                 AxumPath(object_key): AxumPath<String>,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri,
+                 body: axum::body::Bytes| async move {
+                    // Enforce sub-account `100057088201(cercis)` prefix policy: ONLY `cercis/*` is allowed!
+                    if !object_key.starts_with("cercis/") {
+                        return (StatusCode::FORBIDDEN, "AccessDenied: outside /cercis/")
+                            .into_response();
+                    }
+                    let q = uri.query().unwrap_or("");
+                    let mut params = BTreeMap::new();
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            params.insert(k, v);
+                        }
+                    }
+                    if params.get("q-sign-algorithm") != Some(&"sha1")
+                        || params.get("q-ak") != Some(&cos.secret_id.as_str())
+                        || params.get("q-header-list") != Some(&"host")
+                    {
+                        return (StatusCode::FORBIDDEN, "SignatureDoesNotMatch: bad params")
+                            .into_response();
+                    }
+                    let key_time = params.get("q-key-time").copied().unwrap_or("");
+                    let given_sig = params.get("q-signature").copied().unwrap_or("");
+                    let host_hdr = headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let encoded_host: String = host_hdr
+                        .bytes()
+                        .map(|b| {
+                            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                                (b as char).to_string()
+                            } else {
+                                format!("%{b:02x}")
+                            }
+                        })
+                        .collect();
+                    let sign_key = hmac_sha1_hex(cos.secret_key.as_bytes(), key_time.as_bytes());
+                    let http_str = format!("put\n/{object_key}\n\nhost={encoded_host}\n");
+                    let str_to_sign =
+                        format!("sha1\n{key_time}\n{}\n", sha1_hex(http_str.as_bytes()));
+                    let expected_sig = hmac_sha1_hex(sign_key.as_bytes(), str_to_sign.as_bytes());
+                    if given_sig != expected_sig {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "SignatureDoesNotMatch: expected {expected_sig}, got {given_sig}"
+                            ),
+                        )
+                            .into_response();
+                    }
+                    let ctype = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    cos.objects
+                        .lock()
+                        .unwrap()
+                        .insert(object_key, (ctype, body.to_vec()));
+                    StatusCode::OK.into_response()
+                },
+            ),
+        )
+        .with_state(mock_cos);
+    let cos_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cos_addr = cos_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cos_listener, cos_app).await;
+    });
+
+    // 6c. Edit `config.cirru` on disk while server is running (zero restart required!).
+    let updated_cfg = format!(
+        r#"{{}}
+  :cos $ {{}}
+    :bucket |tiye-cn-1306748783
+    :region |ap-shanghai
+    :prefix |cercis/
+    :subaccount "|100057088201(cercis)"
+    :upload-endpoint |http://{cos_addr}
+    :cdn-base-url |https://cdn.tiye.test
+    :secret-id |AKID_SUB_100057088201
+    :secret-key |COS_SECRET_KEY_SUB_CERCIS_999
+    :presign-ttl-secs 900
+"#
+    );
+    std::fs::write(&cfg_file_path, updated_cfg).unwrap();
+
+    let cdn_after = run_cli(&["cdn", "status"]);
+    assert_eq!(cdn_after["ready"], true);
+    assert_eq!(cdn_after["cdn_base_url"], "https://cdn.tiye.test");
+
+    // 6d. Test explicit two-step flow: `cercis cdn presign` -> `cercis cdn put <upload_url> <file>`!
+    let single_asset = tmp.path().join("logo.svg");
+    std::fs::write(&single_asset, "<svg>cercis</svg>").unwrap();
+    let presigned_json = run_cli(&[
+        "cdn",
+        "presign",
+        "portal",
+        single_asset.to_str().unwrap(),
+        "--scope",
+        "manual-v1",
+    ]);
+    let item0 = &presigned_json["items"][0];
+    assert_eq!(item0["object_key"], "cercis/apps/portal/manual-v1/logo.svg");
+    assert_eq!(
+        item0["cdn_url"],
+        "https://cdn.tiye.test/cercis/apps/portal/manual-v1/logo.svg"
+    );
+    let upload_url = item0["upload_url"].as_str().unwrap();
+    let put_out = run_cli(&["cdn", "put", upload_url, single_asset.to_str().unwrap()]);
+    assert_eq!(put_out["ok"], true);
+    assert_eq!(put_out["status"], 200);
+    assert!(
+        cos_objects
+            .lock()
+            .unwrap()
+            .contains_key("cercis/apps/portal/manual-v1/logo.svg")
+    );
+
+    // 6e. Test `cercis deploy` automatic CDN offload + HTML rewriting + 307 static redirect!
+    let fe_cdn = tmp.path().join("fe-cdn");
+    std::fs::create_dir_all(fe_cdn.join("assets")).unwrap();
+    std::fs::write(
+        fe_cdn.join("index.html"),
+        r#"<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"><script type="module" src="/assets/app.js"></script></head><body><h1>CDN App</h1></body></html>"#,
+    )
+    .unwrap();
+    std::fs::write(fe_cdn.join("assets/app.js"), "console.log('from-cdn');").unwrap();
+    std::fs::write(fe_cdn.join("assets/app.css"), "body{margin:0}").unwrap();
+
+    let dep_cdn = run_cli(&[
+        "deploy",
+        "--slug",
+        "portal",
+        "--frontend-dir",
+        fe_cdn.to_str().unwrap(),
+        "--summary",
+        "v3 with COS CDN offload",
+    ]);
+    assert_eq!(dep_cdn["revision"]["seq"], 3);
+    assert_eq!(dep_cdn["revision"]["cdn_assets_count"], 2);
+
+    // Verify `index.html` served on `rev3--portal.apps.test.local` rewrites both assets to `https://cdn.tiye.test/cercis/apps/portal/fe-...`!
+    let rev3_html = http
+        .get(format!("{server_url}/"))
+        .header("x-cercis-host", "rev3--portal.apps.test.local")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        rev3_html.contains("https://cdn.tiye.test/cercis/apps/portal/fe-"),
+        "expected CDN URL in rewritten HTML, got: {rev3_html}"
+    );
+    assert!(rev3_html.contains("/assets/app.js\" crossorigin>"));
+    assert!(rev3_html.contains("/assets/app.css\" crossorigin>"));
+
+    // Verify direct hit to `/assets/app.js` on `rev3--portal.apps.test.local` returns 307 redirect to CDN!
+    let no_redir_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let redir_resp = no_redir_http
+        .get(format!("{server_url}/assets/app.js"))
+        .header("x-cercis-host", "rev3--portal.apps.test.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        redir_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("https://cdn.tiye.test/cercis/apps/portal/fe-")
+    );
+
+    // 6f. Pushing the exact same directory via `cercis cdn push` deduplicates (`cached_count == 2`, `uploaded_count == 0` for static files)!
+    let push_again = run_cli(&[
+        "cdn",
+        "push",
+        "portal",
+        fe_cdn.join("assets").to_str().unwrap(),
+    ]);
+    assert_eq!(push_again["ok"], true);
+    assert_eq!(push_again["uploaded_count"], 2);
+    let push_cached = run_cli(&[
+        "cdn",
+        "push",
+        "portal",
+        fe_cdn.join("assets").to_str().unwrap(),
+    ]);
+    assert_eq!(push_cached["uploaded_count"], 0);
+    assert_eq!(push_cached["cached_count"], 2);
+
     let _ = state_ref.run_gc_pass().await.unwrap();
 }
 
@@ -697,6 +934,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         public_scheme: "http".into(),
         public_port: Some(cercis_port),
         data_dir: tmp.path().join("cercis-data"),
+        config_file: None,
         web_dist_dir: Some(workspace_root.join("web/dist")),
         master_secret: "real-e2e-master-secret-key-2026-cercis".into(),
         allow_open_registration: false,

@@ -183,6 +183,29 @@ cercis rev pin notes 4
 cercis rev delete notes 3
 ```
 
+## 8. 前端静态资源 COS / CDN（`/cercis/`）授权直传
+
+当服务端 `config.cirru` 配置好腾讯云 COS 子账号密钥后，密钥始终只保留在服务端，本地 CLI 通过服务端签发的短期预签名 `PUT` 地址（限定在 `/cercis/apps/<slug>/...` 路径下）直传对象存储：
+
+```bash
+# 1. 查看服务端 COS / CDN 配置就绪状态与配置文件路径
+cercis cdn status
+
+# 2. 向服务端请求某个文件或目录的预签名授权上传地址（COS v5 q-sign-algorithm=sha1）
+cercis cdn presign notes ./dist --scope v1
+cercis cdn presign notes ./dist/assets/index.js --format json
+
+# 3. 向已获取的预签名授权地址直接推送本地文件
+cercis cdn put "<upload_url>" ./dist/assets/index.js
+
+# 4. 一步完成请求授权地址 + 并发推送（已上传过相同 SHA-256 的文件自动跳过）
+cercis cdn push notes ./dist
+
+# 5. cercis deploy 自动卸载：当服务端 COS 就绪时，cercis deploy 自动将非 HTML 静态资源直传 CDN，
+#    应用同域 index.html 自动改写静态资源引用至 CDN 地址（未配置密钥前自动回退本地静态包，也可传 --no-cdn 跳过）
+cercis deploy --dir .
+```
+
 前端页面也可将 `window.onerror` / `unhandledrejection` 上报至同域内置端点 `POST /_cercis/telemetry/error`（JSON `{"message":"...","path":location.pathname}`），错误会与后端 WASI 5xx / Trap 一并出现在 `cercis errors <slug>` 及管理控制台中。
 
 WASI 后端运行时自动注入以下只读环境变量：

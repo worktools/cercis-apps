@@ -27,6 +27,9 @@ struct Args {
     public_port: Option<u16>,
     #[arg(long, default_value = "./.cercis-dev")]
     data_dir: PathBuf,
+    /// Optional path to Cirru EDN (`config.cirru`) or TOML server config (defaults to `<data-dir>/config.cirru`).
+    #[arg(long)]
+    config_file: Option<PathBuf>,
     #[arg(long)]
     web_dist: Option<PathBuf>,
     #[arg(
@@ -86,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             public_scheme: args.public_scheme,
             public_port: args.public_port,
             data_dir: args.data_dir,
+            config_file: args.config_file,
             web_dist_dir: args.web_dist,
             master_secret: args.master_key,
             allow_open_registration: args.allow_open_registration,
@@ -117,6 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_scheme: args.public_scheme,
         public_port,
         data_dir: args.data_dir,
+        config_file: args.config_file,
         web_dist_dir: args.web_dist,
         master_secret: args.master_key,
         allow_open_registration: args.allow_open_registration,

@@ -18,7 +18,14 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub mod cos;
 pub mod testing;
+
+pub use cos::{
+    CosCdnConfig, CosPresignedUpload, DEFAULT_COS_BUCKET, DEFAULT_COS_PREFIX, DEFAULT_COS_REGION,
+    DEFAULT_COS_SUBACCOUNT, ServerFileConfig, encode_object_key_path, normalize_cos_prefix,
+    rewrite_html_cdn_assets, sanitize_relative_asset_path,
+};
 
 pub use testing::{
     BehaviorScenario, BehaviorStep, DestructiveMigrationFinding, MigrationDiffReport,
@@ -406,6 +413,9 @@ pub struct RevisionRecord {
     pub status: RevisionStatus,
     pub summary: String,
     pub frontend_sha256: Option<String>,
+    /// Static asset paths offloaded to COS/CDN (`rel_path` -> `object_key` under `cercis/...`).
+    #[serde(default)]
+    pub cdn_assets: BTreeMap<String, String>,
     pub wasm_sha256: Option<String>,
     pub migration_source: Option<String>,
     #[serde(default)]

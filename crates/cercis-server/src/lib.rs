@@ -24,11 +24,11 @@ use base64::{
 };
 use cercis_core::{
     AppApiProtect, AppAuthMode, AppErrorLogEntry, AppMemberRole, AppRecord, AppRuntimeLogEntry,
-    ApprovalStatus, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, HostRoute,
-    MigrationScript, Result, RevisionDbMode, RevisionRecord, RevisionStatus, SecretSealer,
-    UserRecord, UserRole, classify_host_with_consoles, generate_api_token,
-    generate_cli_device_codes, hash_password, is_read_only_unid_query, now_ms, sha256_hex,
-    verify_password,
+    ApprovalStatus, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, CosCdnConfig,
+    HostRoute, MigrationScript, Result, RevisionDbMode, RevisionRecord, RevisionStatus,
+    SecretSealer, ServerFileConfig, UserRecord, UserRole, classify_host_with_consoles,
+    generate_api_token, generate_cli_device_codes, hash_password, is_read_only_unid_query, now_ms,
+    rewrite_html_cdn_assets, sanitize_relative_asset_path, sha256_hex, verify_password,
 };
 use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
 use cercis_storage::{
@@ -48,6 +48,7 @@ pub struct ServerConfig {
     pub public_scheme: String,
     pub public_port: Option<u16>,
     pub data_dir: PathBuf,
+    pub config_file: Option<PathBuf>,
     pub web_dist_dir: Option<PathBuf>,
     pub master_secret: String,
     pub allow_open_registration: bool,
@@ -102,8 +103,51 @@ impl ServerState {
             rate_limiter: rate_limit::LoginRateLimiter::new(),
             qr_tickets: Mutex::new(BTreeMap::new()),
         });
+        let _ = state.ensure_default_config_file();
         let _ = state.sync_unionid_tokens_file();
         Ok(state)
+    }
+
+    pub fn resolved_config_file_path(&self) -> PathBuf {
+        self.config
+            .config_file
+            .clone()
+            .unwrap_or_else(|| self.config.data_dir.join("config.cirru"))
+    }
+
+    /// Seed `<data_dir>/config.cirru` (mode 0600) with the `tiye-cn-1306748783` / `cercis/` template
+    /// if no config file exists yet, so operators can fill in COS credentials directly on disk.
+    pub fn ensure_default_config_file(&self) -> Result<()> {
+        let path = self.resolved_config_file_path();
+        if path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CercisError::internal(format!("create config dir '{}': {e}", parent.display()))
+            })?;
+        }
+        fs::write(&path, ServerFileConfig::default_cirru_template())
+            .map_err(|e| CercisError::internal(format!("write '{}': {e}", path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Dynamically load `config.cirru` (plus `CERCIS_COS_*` env overrides) so edits to `config.cirru`
+    /// take effect immediately without restarting `cercis-server`.
+    pub fn load_cos_config(&self) -> Result<CosCdnConfig> {
+        let path = self.resolved_config_file_path();
+        let mut cos = if path.is_file() {
+            ServerFileConfig::from_file(&path)?.cos
+        } else {
+            CosCdnConfig::default()
+        };
+        cos.apply_env_overrides();
+        Ok(cos)
     }
 
     /// Persist `_empty`, all active app `prod_db` tokens, and all non-expired preview DB tokens
@@ -278,6 +322,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/apps/{slug}/db/tables", get(api_app_db_tables))
         .route("/api/v1/apps/{slug}/db/query", post(api_app_db_query))
         .route("/api/v1/apps/{slug}/auth-users", get(api_app_auth_users))
+        .route("/api/v1/cdn/status", get(api_cdn_status))
+        .route("/api/v1/apps/{slug}/cdn/presign", post(api_app_cdn_presign))
+        .route("/api/v1/apps/{slug}/cdn/confirm", post(api_app_cdn_confirm))
         .route("/api/v1/errors", get(api_global_errors))
         .route("/api/v1/approvals", get(api_list_approvals))
         .route("/api/v1/approvals/{id}/decide", post(api_decide_approval))
@@ -361,6 +408,7 @@ fn error_response(err: CercisError) -> Response {
         "E_GONE" => StatusCode::GONE,
         "E_RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "E_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
+        "E_COS_NOT_CONFIGURED" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -943,6 +991,7 @@ fn serialize_revision_view(state: &ServerState, rev: &RevisionRecord) -> serde_j
         "status": rev.status,
         "summary": rev.summary,
         "frontend_sha256": rev.frontend_sha256,
+        "cdn_assets_count": rev.cdn_assets.len(),
         "wasm_sha256": rev.wasm_sha256,
         "has_migration": rev.migration_source.is_some() || !rev.migrations.is_empty(),
         "migration_count": rev.migrations.len(),
@@ -1362,6 +1411,8 @@ pub struct DeployRevisionRequest {
     #[serde(default)]
     pub index_html: Option<String>,
     #[serde(default)]
+    pub cdn_assets: BTreeMap<String, String>,
+    #[serde(default)]
     pub wasm_b64: Option<String>,
     #[serde(default)]
     pub migration_source: Option<String>,
@@ -1437,6 +1488,41 @@ async fn api_deploy_revision(
         None
     };
 
+    // 1b. Validate or inherit COS/CDN offloaded frontend asset mapping (`rel_path` -> `cercis/apps/<slug>/...`).
+    let cos_prefix = state
+        .load_cos_config()
+        .map(|c| c.normalized_prefix())
+        .unwrap_or_else(|_| cercis_core::DEFAULT_COS_PREFIX.to_owned());
+    let allowed_app_prefix = format!("{cos_prefix}apps/{}/", app.slug);
+    let cdn_assets = if !req.cdn_assets.is_empty() {
+        let mut clean_map = BTreeMap::new();
+        for (rel_raw, key_raw) in &req.cdn_assets {
+            let clean_rel = match sanitize_relative_asset_path(rel_raw) {
+                Ok(p) => p,
+                Err(e) => return error_response(e),
+            };
+            let clean_key = match sanitize_relative_asset_path(key_raw) {
+                Ok(k) => k,
+                Err(e) => return error_response(e),
+            };
+            if !clean_key.starts_with(&allowed_app_prefix) {
+                return error_response(CercisError::bad_request(format!(
+                    "cdn_assets object key '{clean_key}' must reside under '{allowed_app_prefix}'"
+                )));
+            }
+            clean_map.insert(clean_rel, clean_key);
+        }
+        clean_map
+    } else if req.frontend_tar_gz_b64.is_none() && req.index_html.is_none() && req.inherit_previous
+    {
+        previous_base
+            .as_ref()
+            .map(|r| r.cdn_assets.clone())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
     // 2. Ingest, validate & AOT-precompile WASI 0.2 HTTP component (or inherit).
     let wasm_sha256 = if let Some(b64) = &req.wasm_b64 {
         let bytes = match BASE64_STD.decode(b64.trim()) {
@@ -1459,7 +1545,7 @@ async fn api_deploy_revision(
         None
     };
 
-    if frontend_sha256.is_none() && wasm_sha256.is_none() {
+    if frontend_sha256.is_none() && cdn_assets.is_empty() && wasm_sha256.is_none() {
         return error_response(CercisError::bad_request(
             "revision must provide at least a frontend bundle or a WASI HTTP backend component",
         ));
@@ -1552,6 +1638,7 @@ async fn api_deploy_revision(
             req.summary.trim().to_owned()
         },
         frontend_sha256,
+        cdn_assets,
         wasm_sha256,
         migration_source: migration_clean,
         migrations: effective_migrations,
@@ -2030,6 +2117,251 @@ async fn api_global_errors(
     into_api_resp(res, StatusCode::OK)
 }
 
+// --- Tencent COS (`/cercis/`) Presigned Upload & CDN Endpoints ---
+
+async fn api_cdn_status(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let _ = authenticate_user(&state, &headers)?;
+        let cos = state.load_cos_config()?;
+        let upload_origin = cos
+            .resolve_upload_origin_and_host()
+            .ok()
+            .map(|(origin, _)| origin);
+        let cdn_base_url = cos.resolve_public_base_url().ok();
+        Ok(serde_json::json!({
+            "ok": true,
+            "ready": cos.is_ready(),
+            "enabled": cos.enabled,
+            "bucket": cos.bucket,
+            "region": cos.region,
+            "prefix": cos.normalized_prefix(),
+            "subaccount": cos.subaccount,
+            "cdn_base_url": cdn_base_url,
+            "upload_origin": upload_origin,
+            "has_secret_id": !cos.secret_id.trim().is_empty(),
+            "has_secret_key": !cos.secret_key.trim().is_empty(),
+            "presign_ttl_secs": cos.presign_ttl_secs,
+            "config_file": state.resolved_config_file_path(),
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct CdnPresignFileInput {
+    path: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    cache_control: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CdnPresignReq {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    force: bool,
+    files: Vec<CdnPresignFileInput>,
+}
+
+async fn api_app_cdn_presign(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<CdnPresignReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden(
+            "Maintainer or Owner role required to request CDN presigned upload URLs",
+        ));
+    }
+    if req.files.is_empty() || req.files.len() > 2000 {
+        return error_response(CercisError::bad_request(
+            "files list must contain between 1 and 2000 entries",
+        ));
+    }
+    let cos = match state.load_cos_config() {
+        Ok(c) => c,
+        Err(e) => return error_response(e),
+    };
+    if !cos.is_ready() {
+        return error_response(CercisError::new(
+            "E_COS_NOT_CONFIGURED",
+            format!(
+                "COS/CDN credentials are not configured yet; fill in `:secret-id` and `:secret-key` in '{}'",
+                state.resolved_config_file_path().display()
+            ),
+        ));
+    }
+
+    let now = now_ms();
+    let raw_scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("manual-{now}"));
+    let scope_clean = match sanitize_relative_asset_path(&raw_scope) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+    let public_base = match cos.resolve_public_base_url() {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+
+    let mut items = Vec::with_capacity(req.files.len());
+    for f in &req.files {
+        let rel_path = match sanitize_relative_asset_path(&f.path) {
+            Ok(p) => p,
+            Err(e) => return error_response(e),
+        };
+        let subpath = format!("apps/{}/{scope_clean}/{rel_path}", app.slug);
+        let ctype = f
+            .content_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| guess_content_type(std::path::Path::new(&rel_path)).to_owned());
+        let cache_ctrl = f
+            .cache_control
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if rel_path.ends_with(".html") {
+                    "no-cache".to_owned()
+                } else {
+                    "public, max-age=31536000, immutable".to_owned()
+                }
+            });
+        let presigned =
+            match cos.presign_put_object(&subpath, &ctype, &cache_ctrl, now, req.ttl_secs) {
+                Ok(p) => p,
+                Err(e) => return error_response(e),
+            };
+        let already_uploaded = !req.force
+            && f.sha256
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sha| {
+                    state
+                        .meta
+                        .is_cdn_object_uploaded(&presigned.object_key, sha)
+                        .unwrap_or(false)
+                });
+        items.push(serde_json::json!({
+            "path": rel_path,
+            "size": f.size,
+            "sha256": f.sha256,
+            "object_key": presigned.object_key,
+            "upload_url": presigned.upload_url,
+            "cdn_url": presigned.cdn_url,
+            "method": "PUT",
+            "headers": {
+                "Content-Type": presigned.content_type,
+                "Cache-Control": presigned.cache_control,
+            },
+            "already_uploaded": already_uploaded,
+            "expires_at_ms": presigned.expires_at_ms,
+        }));
+    }
+
+    let _ = state.meta.append_audit_log(
+        user.id,
+        Some(&app.slug),
+        "cdn.presign",
+        &scope_clean,
+        format!("files={}", items.len()),
+    );
+
+    Json(serde_json::json!({
+        "ok": true,
+        "slug": app.slug,
+        "scope": scope_clean,
+        "bucket": cos.bucket,
+        "region": cos.region,
+        "prefix": cos.normalized_prefix(),
+        "cdn_base_url": public_base,
+        "items": items,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CdnConfirmItem {
+    object_key: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct CdnConfirmReq {
+    uploads: Vec<CdnConfirmItem>,
+}
+
+async fn api_app_cdn_confirm(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<CdnConfirmReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden("Maintainer or Owner role required"));
+    }
+    let cos_prefix = state
+        .load_cos_config()
+        .map(|c| c.normalized_prefix())
+        .unwrap_or_else(|_| cercis_core::DEFAULT_COS_PREFIX.to_owned());
+    let allowed_prefix = format!("{cos_prefix}apps/{}/", app.slug);
+    let mut pairs = Vec::with_capacity(req.uploads.len());
+    for item in req.uploads {
+        let clean_key = match sanitize_relative_asset_path(&item.object_key) {
+            Ok(k) => k,
+            Err(e) => return error_response(e),
+        };
+        if !clean_key.starts_with(&allowed_prefix) {
+            return error_response(CercisError::bad_request(format!(
+                "object_key '{clean_key}' must start with '{allowed_prefix}'"
+            )));
+        }
+        pairs.push((clean_key, item.sha256));
+    }
+    match state.meta.record_cdn_uploads(&pairs) {
+        Ok(recorded) => Json(serde_json::json!({
+            "ok": true,
+            "recorded": recorded,
+        }))
+        .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 #[derive(Deserialize)]
 struct DbRevisionQuery {
     revision: Option<u64>,
@@ -2463,7 +2795,8 @@ async fn serve_tenant_request(
     }
 
     let route_to_wasi = rev.wasm_sha256.is_some()
-        && (rev.frontend_sha256.is_none() || path.starts_with(&app.api_prefix));
+        && ((rev.frontend_sha256.is_none() && rev.cdn_assets.is_empty())
+            || path.starts_with(&app.api_prefix));
 
     if route_to_wasi {
         let wasm_sha256 = rev.wasm_sha256.clone().expect("checked is_some");
@@ -2620,6 +2953,32 @@ async fn serve_tenant_request(
         }
     }
 
+    let cos_for_cdn = if rev.cdn_assets.is_empty() {
+        None
+    } else {
+        state.load_cos_config().ok()
+    };
+
+    // Direct hit on an offloaded static asset -> redirect straight to the COS/CDN edge URL.
+    if (method == Method::GET || method == Method::HEAD)
+        && let Some(cos) = &cos_for_cdn
+    {
+        let rel_candidate = path.trim_start_matches('/');
+        if !rel_candidate.is_empty()
+            && let Some(object_key) = rev.cdn_assets.get(rel_candidate)
+            && let Ok(cdn_url) = cos.public_url_for_key(object_key)
+        {
+            return Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(header::LOCATION, cdn_url)
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header("x-cercis-app", &app.slug)
+                .header("x-cercis-revision", format!("r{}", rev.seq))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
     // Serve static frontend bundle with SPA fallback on HTML navigation requests.
     if let Some(fe_digest) = &rev.frontend_sha256 {
         if method != Method::GET && method != Method::HEAD {
@@ -2641,6 +3000,15 @@ async fn serve_tenant_request(
                 } else {
                     "no-cache"
                 };
+                let final_bytes = if asset.content_type.starts_with("text/html")
+                    && let Some(cos) = &cos_for_cdn
+                    && let Ok(public_base) = cos.resolve_public_base_url()
+                    && let Ok(html_str) = std::str::from_utf8(&asset.bytes)
+                {
+                    rewrite_html_cdn_assets(html_str, &public_base, &rev.cdn_assets).into_bytes()
+                } else {
+                    asset.bytes
+                };
                 let mut resp = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, asset.content_type)
@@ -2650,7 +3018,7 @@ async fn serve_tenant_request(
                 let body = if method == Method::HEAD {
                     Body::empty()
                 } else {
-                    Body::from(asset.bytes)
+                    Body::from(final_bytes)
                 };
                 let _ = &mut resp;
                 return resp

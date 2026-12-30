@@ -14,7 +14,7 @@ use cercis_core::{
     AppApiProtect, AppAuthMode, AppMemberRole, BehaviorScenario, CercisManifest,
     ManifestAppSection, ManifestAuthSection, ManifestBuildSection, ManifestRuntimeSection,
     ManifestTestSection, MigrationScript, eval_behavior_assertion, interpolate_json_value,
-    interpolate_vars, json_partial_match, resolve_json_path,
+    interpolate_vars, json_partial_match, resolve_json_path, sha256_hex,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
@@ -207,6 +207,9 @@ enum Commands {
         /// Explicitly allow destructive migration statements (`drop table`, unfiltered `delete`, etc.).
         #[arg(long)]
         allow_destructive: bool,
+        /// Skip offloading static frontend assets to COS/CDN even when configured on the server.
+        #[arg(long)]
+        no_cdn: bool,
         /// Preview TTL in hours before automatic CoW branch GC (0 = no expiry).
         #[arg(long, default_value_t = 72)]
         ttl_hours: u64,
@@ -275,6 +278,11 @@ enum Commands {
     Db {
         #[command(subcommand)]
         command: DbCommand,
+    },
+    /// Request authorized COS/CDN upload URLs (`/cercis/...`) from the server and push frontend assets.
+    Cdn {
+        #[command(subcommand)]
+        command: CdnCommand,
     },
     /// List or decide promote approval requests.
     Approvals {
@@ -387,6 +395,45 @@ enum DbCommand {
         slug: String,
         #[arg(long)]
         revision: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CdnCommand {
+    /// Show server COS/CDN (`/cercis/`) configuration status and `config.cirru` location.
+    Status,
+    /// Request authorized presigned `PUT` URL(s) from the server for a local file or directory.
+    Presign {
+        slug: String,
+        path: PathBuf,
+        /// Optional subpath under `cercis/apps/<slug>/` (defaults to `manual-<timestamp>`).
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Push a local file directly via HTTP `PUT` to an authorized presigned upload URL.
+    Put {
+        upload_url: String,
+        file: PathBuf,
+        #[arg(long)]
+        content_type: Option<String>,
+        #[arg(long)]
+        cache_control: Option<String>,
+    },
+    /// Request authorized URLs from the server and push a local file or directory to COS/CDN.
+    Push {
+        slug: String,
+        path: PathBuf,
+        /// Optional subpath under `cercis/apps/<slug>/` (defaults to content-hash or `manual-<timestamp>`).
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1066,6 +1113,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             skip_build,
             skip_test,
             allow_destructive,
+            no_cdn,
             ttl_hours,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
@@ -1157,10 +1205,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .map(|p| dir.join(p))
             });
 
-            let frontend_b64 = match resolved_fe {
+            let (frontend_b64, cdn_assets) = match resolved_fe {
                 Some(fe_path) if fe_path.is_dir() => {
-                    let archive = pack_dir_to_tar_gz(&fe_path)?;
-                    Some(BASE64_STD.encode(archive))
+                    prepare_frontend_for_deploy(
+                        &auth,
+                        &app_slug,
+                        &fe_path,
+                        !*no_cdn,
+                        format == OutputFormat::Json,
+                    )
+                    .await?
                 }
                 Some(fe_path) if frontend_dir.is_some() => {
                     return Err(format!(
@@ -1168,7 +1222,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         fe_path.display()
                     ));
                 }
-                _ => None,
+                _ => (None, BTreeMap::new()),
             };
 
             let wasm_b64 = match resolved_wasm {
@@ -1219,6 +1273,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     Some(serde_json::json!({
                         "summary": summary,
                         "frontend_tar_gz_b64": frontend_b64,
+                        "cdn_assets": cdn_assets,
                         "wasm_b64": wasm_b64,
                         "migration_source": migration_source,
                         "migrations": ordered_migrations,
@@ -1750,6 +1805,155 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
 
+        Commands::Cdn { command } => match command {
+            CdnCommand::Status => {
+                let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+                let res = auth
+                    .api_json(reqwest::Method::GET, "/api/v1/cdn/status", None)
+                    .await?;
+                let ready = res["ready"].as_bool().unwrap_or(false);
+                let bucket = res["bucket"].as_str().unwrap_or("-");
+                let region = res["region"].as_str().unwrap_or("-");
+                let prefix = res["prefix"].as_str().unwrap_or("-");
+                let sub = res["subaccount"].as_str().unwrap_or("-");
+                let cdn_base = res["cdn_base_url"].as_str().unwrap_or("-");
+                let cfg_file = res["config_file"].as_str().unwrap_or("-");
+                let summary = format!(
+                    "ready:       {ready}\nbucket:      {bucket} ({region})\nprefix:      {prefix}\nsubaccount:  {sub}\ncdn_base:    {cdn_base}\nconfig_file: {cfg_file}"
+                );
+                print_output(format, &res, &summary);
+            }
+            CdnCommand::Presign {
+                slug,
+                path,
+                scope,
+                ttl_secs,
+                force,
+            } => {
+                let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+                let files = collect_local_asset_files(path)?;
+                if files.is_empty() {
+                    return Err(format!("no files found in '{}'", path.display()));
+                }
+                let req_files: Vec<_> = files
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "path": f.rel_path,
+                            "size": f.bytes.len(),
+                            "sha256": f.sha256,
+                            "content_type": f.content_type,
+                            "cache_control": f.cache_control,
+                        })
+                    })
+                    .collect();
+                let res = auth
+                    .api_json(
+                        reqwest::Method::POST,
+                        &format!("/api/v1/apps/{slug}/cdn/presign"),
+                        Some(serde_json::json!({
+                            "scope": scope,
+                            "ttl_secs": ttl_secs,
+                            "force": force,
+                            "files": req_files,
+                        })),
+                    )
+                    .await?;
+                let mut lines = Vec::new();
+                if let Some(items) = res["items"].as_array() {
+                    for it in items {
+                        let p = it["path"].as_str().unwrap_or("-");
+                        let cdn_url = it["cdn_url"].as_str().unwrap_or("-");
+                        let up_url = it["upload_url"].as_str().unwrap_or("-");
+                        lines.push(format!(
+                            "{p}\n  cdn_url:    {cdn_url}\n  upload_url: {up_url}"
+                        ));
+                    }
+                }
+                print_output(format, &res, &lines.join("\n"));
+            }
+            CdnCommand::Put {
+                upload_url,
+                file,
+                content_type,
+                cache_control,
+            } => {
+                if !file.is_file() {
+                    return Err(format!("file '{}' does not exist", file.display()));
+                }
+                let bytes =
+                    fs::read(file).map_err(|e| format!("read '{}': {e}", file.display()))?;
+                let ctype = content_type
+                    .clone()
+                    .unwrap_or_else(|| guess_cli_content_type(file).to_owned());
+                let cctrl = cache_control.clone().unwrap_or_else(|| {
+                    if file.extension().and_then(|s| s.to_str()) == Some("html") {
+                        "no-cache".to_owned()
+                    } else {
+                        "public, max-age=31536000, immutable".to_owned()
+                    }
+                });
+                let status =
+                    put_bytes_to_presigned_url(upload_url, bytes.clone(), &ctype, &cctrl).await?;
+                let out = serde_json::json!({
+                    "ok": true,
+                    "status": status,
+                    "bytes": bytes.len(),
+                    "content_type": ctype,
+                    "cache_control": cctrl,
+                    "upload_url": upload_url,
+                });
+                print_output(
+                    format,
+                    &out,
+                    &format!(
+                        "uploaded {} ({} bytes, HTTP {status})",
+                        file.display(),
+                        bytes.len()
+                    ),
+                );
+            }
+            CdnCommand::Push {
+                slug,
+                path,
+                scope,
+                ttl_secs,
+                force,
+            } => {
+                let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+                let files = collect_local_asset_files(path)?;
+                if files.is_empty() {
+                    return Err(format!("no files found in '{}'", path.display()));
+                }
+                let effective_scope = scope
+                    .clone()
+                    .unwrap_or_else(|| compute_bundle_scope(&files));
+                let pushed = presign_and_upload_files(
+                    &auth,
+                    slug,
+                    &effective_scope,
+                    &files,
+                    *ttl_secs,
+                    *force,
+                )
+                .await?;
+                let mut lines = vec![format!(
+                    "pushed {} file(s) ({} uploaded, {} cached) to scope '{}'",
+                    files.len(),
+                    pushed.uploaded_count,
+                    pushed.cached_count,
+                    effective_scope
+                )];
+                for item in &pushed.items {
+                    if let Some(cdn_url) = item["cdn_url"].as_str() {
+                        let p = item["path"].as_str().unwrap_or("-");
+                        lines.push(format!("  {p:<32} -> {cdn_url}"));
+                    }
+                }
+                print_output(format, &pushed.raw_response, &lines.join("\n"));
+            }
+        },
+
         Commands::Approvals { command } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
             match command {
@@ -2218,4 +2422,357 @@ fn append_dir_filtered<W: std::io::Write>(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct LocalAssetFile {
+    rel_path: String,
+    bytes: Vec<u8>,
+    sha256: String,
+    content_type: String,
+    cache_control: String,
+}
+
+struct CdnPushOutcome {
+    uploaded_count: usize,
+    cached_count: usize,
+    cdn_base_url: String,
+    prefix: String,
+    assets_map: BTreeMap<String, String>,
+    items: Vec<serde_json::Value>,
+    raw_response: serde_json::Value,
+}
+
+fn collect_local_asset_files(target: &Path) -> Result<Vec<LocalAssetFile>, String> {
+    if target.is_file() {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid file name '{}'", target.display()))?
+            .to_owned();
+        let bytes = fs::read(target).map_err(|e| format!("read '{}': {e}", target.display()))?;
+        let sha256 = sha256_hex(&bytes);
+        let content_type = guess_cli_content_type(target).to_owned();
+        let cache_control = if name.ends_with(".html") {
+            "no-cache".to_owned()
+        } else {
+            "public, max-age=31536000, immutable".to_owned()
+        };
+        return Ok(vec![LocalAssetFile {
+            rel_path: name,
+            bytes,
+            sha256,
+            content_type,
+            cache_control,
+        }]);
+    }
+    if !target.is_dir() {
+        return Err(format!("path '{}' does not exist", target.display()));
+    }
+    let mut out = Vec::new();
+    collect_dir_assets_rec(target, target, &mut out)?;
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+fn collect_dir_assets_rec(
+    base: &Path,
+    current: &Path,
+    out: &mut Vec<LocalAssetFile>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(current).map_err(|e| format!("read '{}': {e}", current.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            collect_dir_assets_rec(base, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+            let sha256 = sha256_hex(&bytes);
+            let content_type = guess_cli_content_type(&path).to_owned();
+            let cache_control = if rel.ends_with(".html") {
+                "no-cache".to_owned()
+            } else {
+                "public, max-age=31536000, immutable".to_owned()
+            };
+            out.push(LocalAssetFile {
+                rel_path: rel,
+                bytes,
+                sha256,
+                content_type,
+                cache_control,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn compute_bundle_scope(files: &[LocalAssetFile]) -> String {
+    let mut acc = String::new();
+    for f in files {
+        acc.push_str(&f.rel_path);
+        acc.push(':');
+        acc.push_str(&f.sha256);
+        acc.push('\n');
+    }
+    let digest = sha256_hex(acc.as_bytes());
+    format!("fe-{}", &digest[..16])
+}
+
+fn pack_selected_files_to_tar_gz(files: &[LocalAssetFile]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let enc = GzEncoder::new(&mut out, Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        for f in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(f.bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, &f.rel_path, f.bytes.as_slice())
+                .map_err(|e| format!("pack '{}': {e}", f.rel_path))?;
+        }
+        let enc = tar.into_inner().map_err(|e| format!("finish tar: {e}"))?;
+        enc.finish().map_err(|e| format!("finish gzip: {e}"))?;
+    }
+    Ok(out)
+}
+
+async fn put_bytes_to_presigned_url(
+    upload_url: &str,
+    bytes: Vec<u8>,
+    content_type: &str,
+    cache_control: &str,
+) -> Result<u16, String> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
+    if upload_url.contains("127.0.0.1") || upload_url.contains("localhost") {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("build upload client: {e}"))?;
+    let resp = client
+        .put(upload_url)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .header(reqwest::header::CACHE_CONTROL, cache_control)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("PUT to authorized URL failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "authorized upload rejected ({status}): {}",
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    Ok(status.as_u16())
+}
+
+async fn presign_and_upload_files(
+    auth: &ResolvedAuth,
+    slug: &str,
+    scope: &str,
+    files: &[LocalAssetFile],
+    ttl_secs: Option<u64>,
+    force: bool,
+) -> Result<CdnPushOutcome, String> {
+    let req_files: Vec<_> = files
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "path": f.rel_path,
+                "size": f.bytes.len(),
+                "sha256": f.sha256,
+                "content_type": f.content_type,
+                "cache_control": f.cache_control,
+            })
+        })
+        .collect();
+    let presign_res = auth
+        .api_json(
+            reqwest::Method::POST,
+            &format!("/api/v1/apps/{slug}/cdn/presign"),
+            Some(serde_json::json!({
+                "scope": scope,
+                "ttl_secs": ttl_secs,
+                "force": force,
+                "files": req_files,
+            })),
+        )
+        .await?;
+
+    let items = presign_res["items"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "missing items array in presign response".to_owned())?;
+    let file_by_path: BTreeMap<&str, &LocalAssetFile> =
+        files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut cached_count = 0_usize;
+    let mut assets_map = BTreeMap::new();
+    let mut confirm_uploads = Vec::new();
+
+    for item in &items {
+        let rel_path = item["path"].as_str().unwrap_or("").to_owned();
+        let object_key = item["object_key"].as_str().unwrap_or("").to_owned();
+        let upload_url = item["upload_url"].as_str().unwrap_or("").to_owned();
+        let already = item["already_uploaded"].as_bool().unwrap_or(false);
+        let Some(&local_f) = file_by_path.get(rel_path.as_str()) else {
+            continue;
+        };
+        assets_map.insert(rel_path.clone(), object_key.clone());
+        if already {
+            cached_count += 1;
+            continue;
+        }
+        confirm_uploads.push(serde_json::json!({
+            "object_key": object_key,
+            "sha256": local_f.sha256,
+        }));
+        let bytes = local_f.bytes.clone();
+        let ctype = local_f.content_type.clone();
+        let cctrl = local_f.cache_control.clone();
+        let sem_clone = std::sync::Arc::clone(&sem);
+        join_set.spawn(async move {
+            let _permit = sem_clone.acquire_owned().await.map_err(|e| e.to_string())?;
+            put_bytes_to_presigned_url(&upload_url, bytes, &ctype, &cctrl)
+                .await
+                .map_err(|e| format!("upload '{rel_path}': {e}"))
+        });
+    }
+
+    let mut uploaded_count = 0_usize;
+    while let Some(res) = join_set.join_next().await {
+        let _ = res.map_err(|e| format!("upload task join: {e}"))??;
+        uploaded_count += 1;
+    }
+
+    if !confirm_uploads.is_empty() {
+        let _ = auth
+            .api_json(
+                reqwest::Method::POST,
+                &format!("/api/v1/apps/{slug}/cdn/confirm"),
+                Some(serde_json::json!({ "uploads": confirm_uploads })),
+            )
+            .await;
+    }
+
+    let cdn_base_url = presign_res["cdn_base_url"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let prefix = presign_res["prefix"]
+        .as_str()
+        .unwrap_or("cercis/")
+        .to_owned();
+    let raw_response = serde_json::json!({
+        "ok": true,
+        "slug": slug,
+        "scope": scope,
+        "uploaded_count": uploaded_count,
+        "cached_count": cached_count,
+        "cdn_base_url": cdn_base_url,
+        "items": items,
+    });
+    Ok(CdnPushOutcome {
+        uploaded_count,
+        cached_count,
+        cdn_base_url,
+        prefix,
+        assets_map,
+        items,
+        raw_response,
+    })
+}
+
+/// Package `fe_path` for `cercis deploy`: when COS/CDN is configured on the server and `enable_cdn`
+/// is true, automatically uploads all non-HTML static assets to `/cercis/apps/<slug>/fe-<hash>/...`
+/// via server-issued presigned URLs and packs only `.html` entry files into `frontend_tar_gz_b64`.
+/// Falls back transparently to inline `tar.gz` packaging when COS credentials are not yet configured.
+async fn prepare_frontend_for_deploy(
+    auth: &ResolvedAuth,
+    slug: &str,
+    fe_path: &Path,
+    enable_cdn: bool,
+    quiet_stdout: bool,
+) -> Result<(Option<String>, BTreeMap<String, String>), String> {
+    if enable_cdn {
+        let all_files = collect_local_asset_files(fe_path)?;
+        let (html_files, static_files): (Vec<_>, Vec<_>) = all_files
+            .into_iter()
+            .partition(|f| f.rel_path.ends_with(".html"));
+        if !static_files.is_empty() {
+            let scope = compute_bundle_scope(&static_files);
+            match presign_and_upload_files(auth, slug, &scope, &static_files, None, false).await {
+                Ok(pushed) => {
+                    if !quiet_stdout {
+                        eprintln!(
+                            "cdn: offloaded {} static asset(s) ({} uploaded, {} cached) -> {}/{}apps/{slug}/{scope}/",
+                            static_files.len(),
+                            pushed.uploaded_count,
+                            pushed.cached_count,
+                            pushed.cdn_base_url.trim_end_matches('/'),
+                            pushed.prefix
+                        );
+                    }
+                    let html_b64 = if html_files.is_empty() {
+                        None
+                    } else {
+                        Some(BASE64_STD.encode(pack_selected_files_to_tar_gz(&html_files)?))
+                    };
+                    return Ok((html_b64, pushed.assets_map));
+                }
+                Err(err)
+                    if err.contains("503")
+                        || err.contains("E_COS_NOT_CONFIGURED")
+                        || err.contains("404") =>
+                {
+                    // COS credentials not filled into server `config.cirru` yet; fall back cleanly.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let archive = pack_dir_to_tar_gz(fe_path)?;
+    Ok((Some(BASE64_STD.encode(archive)), BTreeMap::new()))
+}
+
+fn guess_cli_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }

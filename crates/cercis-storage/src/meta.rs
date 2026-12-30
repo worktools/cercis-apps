@@ -29,6 +29,7 @@ const APP_MEMBERS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("ap
 const REVISIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("revisions");
 const APPROVALS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("approvals");
 const AUDIT_LOGS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("audit_logs");
+const CDN_OBJECTS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("cdn_uploaded_objects");
 
 const MAX_RUNTIME_LOGS_PER_APP: usize = 200;
 
@@ -80,6 +81,7 @@ impl PlatformMetaStore {
             let _ = txn.open_table(REVISIONS_TABLE).map_err(map_storage_err)?;
             let _ = txn.open_table(APPROVALS_TABLE).map_err(map_storage_err)?;
             let _ = txn.open_table(AUDIT_LOGS_TABLE).map_err(map_storage_err)?;
+            let _ = txn.open_table(CDN_OBJECTS_TABLE).map_err(map_storage_err)?;
         }
         txn.commit().map_err(map_commit_err)?;
 
@@ -978,6 +980,41 @@ impl PlatformMetaStore {
             .take(limit.min(500))
             .cloned()
             .collect()
+    }
+
+    // --- COS / CDN Uploaded Object Deduplication Ledger ---
+
+    pub fn record_cdn_uploads(&self, items: &[(String, String)]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write().map_err(map_txn_err)?;
+        let mut count = 0_usize;
+        {
+            let mut table = txn.open_table(CDN_OBJECTS_TABLE).map_err(map_storage_err)?;
+            for (obj_key, sha256) in items {
+                if !obj_key.is_empty() && !sha256.is_empty() {
+                    table
+                        .insert(obj_key.as_str(), sha256.as_str())
+                        .map_err(map_storage_err)?;
+                    count += 1;
+                }
+            }
+        }
+        txn.commit().map_err(map_commit_err)?;
+        Ok(count)
+    }
+
+    pub fn is_cdn_object_uploaded(&self, object_key: &str, expected_sha256: &str) -> Result<bool> {
+        if object_key.is_empty() || expected_sha256.is_empty() {
+            return Ok(false);
+        }
+        let txn = self.db.begin_read().map_err(map_txn_err)?;
+        let table = txn.open_table(CDN_OBJECTS_TABLE).map_err(map_storage_err)?;
+        Ok(table
+            .get(object_key)
+            .map_err(map_storage_err)?
+            .is_some_and(|v| v.value() == expected_sha256))
     }
 }
 
