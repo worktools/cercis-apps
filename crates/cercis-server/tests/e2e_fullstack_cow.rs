@@ -450,6 +450,38 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
             .contains("Snapshot v1")
     );
 
+    // Verify Caddy on-demand TLS ask gate: approves console & deployed app, rejects unknown slugs.
+    assert_eq!(
+        http.get(format!(
+            "{server_url}/api/v1/tls-ask?domain=cercis.test.local"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!(
+            "{server_url}/api/v1/tls-ask?domain=portal.apps.test.local"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!(
+            "{server_url}/api/v1/tls-ask?domain=nonexistent.apps.test.local"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
     // Deploy r2 as a preview (WITHOUT promoting yet).
     let dep2 = run_cli(&[
         "deploy",

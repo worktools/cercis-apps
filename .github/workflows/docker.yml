@@ -1,0 +1,92 @@
+name: Docker Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  UNIONID_VERSION: v0.16.0
+  CALCIT_VERSION: 0.80.8
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cercis-docker-release
+
+      - name: Build cercis-server (release)
+        run: cargo build --release --locked --bin cercis-server
+
+      - name: Build unionid ${{ env.UNIONID_VERSION }} (release)
+        run: |
+          git clone --depth 1 --branch "${UNIONID_VERSION}" https://github.com/worktools/unionid.git /tmp/unionid
+          cargo build --release --locked --manifest-path /tmp/unionid/Cargo.toml --bin unionid
+
+      - name: Build Respo + Calcit web console (web/dist)
+        run: |
+          curl -fsSL "https://github.com/calcit-lang/calcit/releases/download/${CALCIT_VERSION}/calcit-ubuntu22.04-x86_64-no-wasm" -o /tmp/calcit
+          chmod +x /tmp/calcit
+          mkdir -p "${HOME}/.config/calcit/modules"
+          git clone --depth 1 --branch 0.21.3 https://github.com/Respo/respo.calcit.git "${HOME}/.config/calcit/modules/respo.calcit"
+          git clone --depth 1 --branch 0.17.0 https://github.com/Respo/respo-ui.calcit.git "${HOME}/.config/calcit/modules/respo-ui.calcit"
+          git clone --depth 1 --branch 0.1.0 https://github.com/Respo/respo-webmcp.calcit.git "${HOME}/.config/calcit/modules/respo-webmcp.calcit"
+          git clone --depth 1 --branch 0.2.58 https://github.com/calcit-lang/js-ffi.git "${HOME}/.config/calcit/modules/js-ffi"
+          mkdir -p web/dist/js-out
+          (cd web && /tmp/calcit --emit-path dist/js-out calcit.cirru --entry web js)
+          cp web/index.html web/main.mjs web/dist/
+
+      - name: Stage container artifacts
+        run: |
+          rm -rf docker-stage
+          mkdir -p docker-stage
+          cp target/release/cercis-server docker-stage/cercis-server
+          cp /tmp/unionid/target/release/unionid docker-stage/unionid
+          cp -R web/dist docker-stage/web-dist
+          ls -lh docker-stage/
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

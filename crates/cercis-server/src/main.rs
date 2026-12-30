@@ -70,9 +70,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     let local_addr = listener.local_addr()?;
-    let public_port = args
-        .public_port
-        .or_else(|| parse_port_from_listen(&local_addr.to_string()));
+    let public_port = args.public_port.or_else(|| {
+        if args.public_scheme.eq_ignore_ascii_case("https") {
+            None
+        } else {
+            parse_port_from_listen(&local_addr.to_string())
+        }
+    });
 
     let mut console_hosts = args.console_hosts;
     if console_hosts.is_empty() {

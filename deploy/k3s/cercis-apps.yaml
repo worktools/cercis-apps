@@ -1,0 +1,136 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cercis-apps
+  namespace: cercis-apps
+  labels:
+    app: cercis-apps
+spec:
+  serviceName: cercis-apps
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cercis-apps
+  template:
+    metadata:
+      labels:
+        app: cercis-apps
+    spec:
+      initContainers:
+        - name: init-cercis-dirs
+          image: ghcr.io/worktools/cercis-apps:latest
+          imagePullPolicy: Always
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p /data/cercis/unionid-dbs /data/cercis/platform
+              printf '_empty=%s\n' "${CERCIS_UNIONID_SEED_TOKEN}" > /data/cercis/boot-tokens.txt
+              chmod 600 /data/cercis/boot-tokens.txt
+          envFrom:
+            - secretRef:
+                name: cercis-secrets
+          volumeMounts:
+            - name: cercis-data
+              mountPath: /data/cercis
+      containers:
+        - name: unionid-cow
+          image: ghcr.io/worktools/cercis-apps:latest
+          imagePullPolicy: Always
+          command:
+            - /usr/local/bin/unionid
+            - server
+            - --db-dir
+            - /data/cercis/unionid-dbs
+            - --tokens-file
+            - /data/cercis/boot-tokens.txt
+            - --admin-token-env
+            - CERCIS_UNIONID_ADMIN_TOKEN
+            - --no-tcp
+            - --http-addr
+            - 127.0.0.1:7879
+            - --idle-close-secs
+            - "60"
+          envFrom:
+            - secretRef:
+                name: cercis-secrets
+          resources:
+            requests:
+              cpu: 25m
+              memory: 48Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: cercis-data
+              mountPath: /data/cercis
+        - name: cercis-server
+          image: ghcr.io/worktools/cercis-apps:latest
+          imagePullPolicy: Always
+          args:
+            - --listen
+            - 0.0.0.0:7900
+            - --base-domain
+            - apps.topix.im
+            - --console-hosts
+            - cercis.topix.im,apps.topix.im
+            - --public-scheme
+            - https
+            - --data-dir
+            - /data/cercis/platform
+            - --web-dist
+            - /opt/cercis/web/dist
+            - --unionid-url
+            - http://127.0.0.1:7879
+            - --unionid-seed-db
+            - _empty
+          envFrom:
+            - secretRef:
+                name: cercis-secrets
+          ports:
+            - name: http
+              containerPort: 7900
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 7900
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 7900
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          volumeMounts:
+            - name: cercis-data
+              mountPath: /data/cercis
+      volumes:
+        - name: cercis-data
+          hostPath:
+            path: /data/cercis
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cercis-apps
+  namespace: cercis-apps
+  labels:
+    app: cercis-apps
+spec:
+  type: NodePort
+  selector:
+    app: cercis-apps
+  ports:
+    - name: http
+      port: 7900
+      targetPort: 7900
+      nodePort: 30090

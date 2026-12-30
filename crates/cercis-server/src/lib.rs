@@ -157,6 +157,7 @@ impl ServerState {
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(api_health))
+        .route("/api/v1/tls-ask", get(api_tls_ask))
         .route("/api/v1/auth/register", post(api_register))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
@@ -245,6 +246,20 @@ async fn host_dispatch_middleware(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
+
+    let host_only = raw_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|(h, _)| h))
+        .unwrap_or_else(|| {
+            raw_host
+                .trim()
+                .split_once(':')
+                .map_or(raw_host.trim(), |(h, _)| h)
+        });
+    if host_only.parse::<std::net::IpAddr>().is_ok() {
+        return next.run(req).await;
+    }
 
     let route = match classify_host_with_consoles(
         &raw_host,
@@ -377,6 +392,50 @@ fn serialize_token_view(tok: &cercis_core::ApiTokenRecord) -> serde_json::Value 
         "expires_at_ms": tok.expires_at_ms,
         "created_at_ms": tok.created_at_ms,
     })
+}
+
+#[derive(Deserialize)]
+struct TlsAskQuery {
+    domain: Option<String>,
+}
+
+/// Caddy `on_demand_tls` ask endpoint: approves certificate issuance ONLY for configured
+/// console hosts, existing active app subdomains, and existing non-expired preview revisions.
+async fn api_tls_ask(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<TlsAskQuery>,
+) -> Response {
+    let Some(domain) = query
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(route) = classify_host_with_consoles(
+        domain,
+        &state.config.base_domain,
+        &state.config.console_hosts,
+    ) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let allowed = match route {
+        HostRoute::ControlPlane => true,
+        HostRoute::ActiveApp { slug } => state.meta.get_app_by_slug(&slug).ok().flatten().is_some(),
+        HostRoute::RevisionPreview { slug, revision_seq } => state
+            .meta
+            .get_app_by_slug(&slug)
+            .ok()
+            .flatten()
+            .and_then(|app| state.meta.get_revision(app.id, revision_seq).ok().flatten())
+            .is_some_and(|rev| rev.status != RevisionStatus::Expired),
+    };
+    if allowed {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
 }
 
 async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
