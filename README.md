@@ -1,3 +1,5 @@
+<p align="center"><img src="./docs/assets/logo.svg" alt="Cercis Apps logo" width="120" /></p>
+
 # Cercis Apps (`worktools/cercis-apps`)
 
 > **状态**：`experimental` · 单机轻量全栈快照应用平台（Static Frontend + Standard `wasi:http/proxy@0.2` Backend + [`unionid`](https://github.com/worktools/unionid) `v0.16.0` Copy-on-Write Database Branching）
