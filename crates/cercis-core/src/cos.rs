@@ -1,7 +1,7 @@
 //! Tencent Cloud COS v5 (`q-sign-algorithm=sha1`) presigned `PUT` URL generation,
 //! server-side `config.cirru` loader, and HTML static asset CDN URL rewriting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -319,6 +319,31 @@ impl CosCdnConfig {
         let base = self.resolve_public_base_url()?;
         let clean = object_key.trim_start_matches('/');
         Ok(format!("{base}/{}", encode_object_key_path(clean)))
+    }
+
+    /// Resolve the per-application COS object key prefix under `<self.normalized_prefix()>`,
+    /// e.g. `"cercis/notes/"` (or `"cercis/notes/v1/"` when `scope` is provided).
+    pub fn app_object_prefix(&self, slug: &str, scope: Option<&str>) -> Result<String> {
+        crate::validate_app_slug(slug)?;
+        let root = self.normalized_prefix();
+        match scope.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sc) => {
+                let clean_sc = sanitize_relative_asset_path(sc)?;
+                Ok(format!("{root}{slug}/{clean_sc}/"))
+            }
+            None => Ok(format!("{root}{slug}/")),
+        }
+    }
+
+    /// Resolve the per-application public CDN base URL ending with `/`,
+    /// e.g. `"https://cos-sh.tiye.me/cercis/notes/"` (suitable directly for `VITE_BASE_URL`).
+    pub fn app_cdn_base_url(&self, slug: &str, scope: Option<&str>) -> Result<String> {
+        let app_prefix = self.app_object_prefix(slug, scope)?;
+        let base = self.resolve_public_base_url()?;
+        Ok(format!(
+            "{base}/{}/",
+            encode_object_key_path(app_prefix.trim_end_matches('/'))
+        ))
     }
 
     /// Generate a Tencent Cloud COS v5 (`q-sign-algorithm=sha1`) presigned `PUT` URL
@@ -659,6 +684,350 @@ fn edn_opt_u64(map: &EdnMapView, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// Classification of frontend HTML asset URL mistakes caught before uploading to COS/CDN.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlPathIssueKind {
+    /// Referenced `http://localhost:...`, `http://127.0.0.1:...`, `file://`, or `../` parent traversal.
+    DevOrInvalidPath,
+    /// Referenced the COS/CDN host or `/cercis/` under another app slug or without `/cercis/<slug>/`.
+    WrongCdnAppPrefix,
+    /// Referenced an asset under `<app_cdn_base_url>` or local `dist/` that does not exist on disk.
+    MissingAssetOnDisk,
+    /// Referenced a local path (`/assets/...` or `./...`) instead of `<app_cdn_base_url>...`.
+    LocalPathInsteadOfCdn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HtmlPathIssue {
+    pub html_file: String,
+    pub kind: HtmlPathIssueKind,
+    pub raw_url: String,
+    pub expected_url: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HtmlCdnCheckReport {
+    pub ok: bool,
+    pub app_slug: String,
+    pub expected_cdn_base_url: String,
+    pub html_files_checked: usize,
+    pub verified_cdn_refs: Vec<String>,
+    pub unhashed_cdn_assets: Vec<String>,
+    pub issues: Vec<HtmlPathIssue>,
+}
+
+/// Audit local built `.html` files (`(rel_path, html_source)`) against `available_dist_files`
+/// (all relative file paths present in `dist/`) and the application's expected CDN base URL
+/// (`<cdn_base_url>/cercis/<slug>/`).
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_html_cdn_paths(
+    html_files: &[(String, String)],
+    available_dist_files: &BTreeSet<String>,
+    app_slug: &str,
+    expected_cdn_base_url: &str,
+    cdn_public_origin: &str,
+    upload_origin: Option<&str>,
+    cos_prefix: &str,
+    allow_local_paths: bool,
+) -> HtmlCdnCheckReport {
+    let expected_base = format!("{}/", expected_cdn_base_url.trim().trim_end_matches('/'));
+    let cdn_origin_clean = cdn_public_origin.trim().trim_end_matches('/');
+    let upload_origin_clean = upload_origin.map(|u| u.trim().trim_end_matches('/'));
+    let norm_prefix = format!("/{}", normalize_cos_prefix(cos_prefix));
+
+    let mut verified_cdn_refs = Vec::new();
+    let mut unhashed_set = BTreeSet::new();
+    let mut issues = Vec::new();
+
+    for (html_file, html_src) in html_files {
+        for (tag_lower, raw_url) in extract_html_asset_urls(html_src) {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("data:")
+                || trimmed.starts_with("mailto:")
+                || trimmed.starts_with("javascript:")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("/_cercis/")
+                || trimmed.starts_with("/api/")
+            {
+                continue;
+            }
+            // Skip non-asset `<link>` relations such as `preconnect`, `dns-prefetch`, or `canonical`.
+            if tag_lower.starts_with("<link") && !is_asset_link_tag(&tag_lower, trimmed) {
+                continue;
+            }
+
+            let split_idx = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+            let (url_no_q, suffix) = trimmed.split_at(split_idx);
+
+            // 1. Block localhost / 127.0.0.1 / file:// / `..` parent traversal.
+            let lower_url = url_no_q.to_ascii_lowercase();
+            if lower_url.starts_with("http://localhost")
+                || lower_url.starts_with("https://localhost")
+                || lower_url.starts_with("http://127.0.0.1")
+                || lower_url.starts_with("https://127.0.0.1")
+                || lower_url.starts_with("file://")
+                || url_no_q.split('/').any(|seg| seg == "..")
+            {
+                issues.push(HtmlPathIssue {
+                    html_file: html_file.clone(),
+                    kind: HtmlPathIssueKind::DevOrInvalidPath,
+                    raw_url: trimmed.to_owned(),
+                    expected_url: None,
+                    message: format!(
+                        "'{html_file}' contains local dev or invalid traversal URL '{trimmed}'"
+                    ),
+                });
+                continue;
+            }
+
+            // 2. Matches this application's exact CDN base URL (`https://<cdn>/cercis/<slug>/...`)!
+            if let Some(after_base) = url_no_q.strip_prefix(&expected_base) {
+                let decoded_rel = percent_decode_path(after_base.trim_start_matches('/'));
+                if decoded_rel.is_empty() || !available_dist_files.contains(&decoded_rel) {
+                    issues.push(HtmlPathIssue {
+                        html_file: html_file.clone(),
+                        kind: HtmlPathIssueKind::MissingAssetOnDisk,
+                        raw_url: trimmed.to_owned(),
+                        expected_url: None,
+                        message: format!(
+                            "'{html_file}' references CDN asset '{trimmed}', but '{decoded_rel}' does not exist in local build directory"
+                        ),
+                    });
+                } else {
+                    verified_cdn_refs.push(trimmed.to_owned());
+                    if looks_like_unhashed_bundle_asset(&decoded_rel) {
+                        unhashed_set.insert(decoded_rel);
+                    }
+                }
+                continue;
+            }
+
+            // 3. Other absolute HTTP(S) / protocol-relative URL:
+            if lower_url.starts_with("http://")
+                || lower_url.starts_with("https://")
+                || lower_url.starts_with("//")
+            {
+                let hits_our_cdn = (!cdn_origin_clean.is_empty()
+                    && url_no_q.starts_with(cdn_origin_clean))
+                    || upload_origin_clean
+                        .is_some_and(|up| !up.is_empty() && url_no_q.starts_with(up))
+                    || url_no_q.contains(&norm_prefix);
+                if hits_our_cdn {
+                    let suggested = guess_expected_cdn_url(
+                        url_no_q,
+                        suffix,
+                        &expected_base,
+                        available_dist_files,
+                    );
+                    issues.push(HtmlPathIssue {
+                        html_file: html_file.clone(),
+                        kind: HtmlPathIssueKind::WrongCdnAppPrefix,
+                        raw_url: trimmed.to_owned(),
+                        expected_url: suggested.clone(),
+                        message: format!(
+                            "'{html_file}' references wrong CDN/app path '{trimmed}' (must start with '{expected_base}'{})",
+                            suggested
+                                .as_deref()
+                                .map(|s| format!(", e.g. '{s}'"))
+                                .unwrap_or_default()
+                        ),
+                    });
+                }
+                continue;
+            }
+
+            // 4. Local relative or root-relative path (`/assets/index.js`, `./main.mjs`, `logo.svg`).
+            let mut rel = url_no_q;
+            while let Some(r) = rel.strip_prefix("./") {
+                rel = r;
+            }
+            rel = rel.trim_start_matches('/');
+            let decoded_rel = percent_decode_path(rel);
+            if decoded_rel.is_empty() || !available_dist_files.contains(&decoded_rel) {
+                issues.push(HtmlPathIssue {
+                    html_file: html_file.clone(),
+                    kind: HtmlPathIssueKind::MissingAssetOnDisk,
+                    raw_url: trimmed.to_owned(),
+                    expected_url: None,
+                    message: format!(
+                        "'{html_file}' references local asset '{trimmed}', but '{decoded_rel}' is missing from build directory (check that --frontend-dir points to built dist/, not unbuilt project root)"
+                    ),
+                });
+            } else if !allow_local_paths {
+                let expected_full = format!(
+                    "{expected_base}{}{suffix}",
+                    encode_object_key_path(&decoded_rel)
+                );
+                issues.push(HtmlPathIssue {
+                    html_file: html_file.clone(),
+                    kind: HtmlPathIssueKind::LocalPathInsteadOfCdn,
+                    raw_url: trimmed.to_owned(),
+                    expected_url: Some(expected_full.clone()),
+                    message: format!(
+                        "'{html_file}' uses local path '{trimmed}' instead of app CDN URL '{expected_full}'"
+                    ),
+                });
+            }
+        }
+    }
+
+    HtmlCdnCheckReport {
+        ok: issues.is_empty(),
+        app_slug: app_slug.to_owned(),
+        expected_cdn_base_url: expected_base,
+        html_files_checked: html_files.len(),
+        verified_cdn_refs,
+        unhashed_cdn_assets: unhashed_set.into_iter().collect(),
+        issues,
+    }
+}
+
+/// Render copy-pasteable CLI & `cercis.cirru` frontend CDN configuration guidance for an application.
+pub fn format_cdn_build_guidance(app_slug: &str, app_cdn_base_url: &str) -> String {
+    let base = format!("{}/", app_cdn_base_url.trim().trim_end_matches('/'));
+    format!(
+        "应用 '{app_slug}' 前端静态资源全局 CDN 路径规范：\n  \
+         • 应用专属 CDN 前缀: {base}\n  \
+         • 本地手动构建示例:   VITE_BASE_URL=\"{base}\" npx vite build --base=\"{base}\"\n  \
+         • cercis.cirru 推荐配置（`cercis deploy` 构建时自动注入 VITE_BASE_URL 与 CERCIS_CDN_BASE_URL）:\n      \
+           :frontend-cmd \"|calcit calcit.cirru --entry web js && npx vite build --base=${{VITE_BASE_URL:-/}}\"\n  \
+         • 构建后本地 dist/index.html 应直接包含完整 CDN 引用，例如:\n      \
+           <script type=\"module\" crossorigin src=\"{base}assets/index-xxxx.js\"></script>\n  \
+         • 预检命令: cercis cdn check {app_slug}"
+    )
+}
+
+fn extract_html_asset_urls(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(end_rel) = html[i..].find('>')
+        {
+            let tag = &html[i..=i + end_rel];
+            let lower = tag.to_ascii_lowercase();
+            if lower.starts_with("<script")
+                || lower.starts_with("<link")
+                || lower.starts_with("<img")
+                || lower.starts_with("<source")
+            {
+                let mut rest = tag;
+                while let Some((attr_pos, attr_len, q_char)) = find_next_url_attr(rest) {
+                    let after_q = &rest[attr_pos + attr_len..];
+                    let Some(val_end) = after_q.find(q_char) else {
+                        break;
+                    };
+                    out.push((lower.clone(), after_q[..val_end].to_owned()));
+                    rest = &after_q[val_end + q_char.len_utf8()..];
+                }
+            }
+            i += end_rel + 1;
+            continue;
+        }
+        let ch = html[i..].chars().next().expect("i < bytes.len()");
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_asset_link_tag(tag_lower: &str, url: &str) -> bool {
+    for rel in [
+        "stylesheet",
+        "modulepreload",
+        "preload",
+        "prefetch",
+        "icon",
+        "apple-touch-icon",
+        "manifest",
+    ] {
+        if tag_lower.contains(rel) {
+            return true;
+        }
+    }
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    for ext in [
+        ".css",
+        ".js",
+        ".mjs",
+        ".svg",
+        ".png",
+        ".ico",
+        ".webp",
+        ".woff2",
+        ".woff",
+        ".ttf",
+        ".webmanifest",
+    ] {
+        if path_only.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+fn guess_expected_cdn_url(
+    wrong_url_no_q: &str,
+    suffix: &str,
+    expected_base: &str,
+    available_dist_files: &BTreeSet<String>,
+) -> Option<String> {
+    for f in available_dist_files {
+        let encoded_f = encode_object_key_path(f);
+        if wrong_url_no_q.ends_with(&format!("/{encoded_f}"))
+            || wrong_url_no_q.ends_with(&format!("/{f}"))
+        {
+            return Some(format!("{expected_base}{encoded_f}{suffix}"));
+        }
+    }
+    None
+}
+
+fn looks_like_unhashed_bundle_asset(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let Some(stem) = Path::new(&lower).file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let is_code_or_style =
+        lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css");
+    if !is_code_or_style {
+        return false;
+    }
+    // Typical Vite/Rollup/Webpack hashed stems end with `-[a-z0-9_-]{6,}` or `.[a-f0-9]{6,}`.
+    let tail_opt = stem
+        .rsplit_once('-')
+        .map(|(_, t)| t)
+        .or_else(|| stem.rsplit_once('.').map(|(_, t)| t));
+    match tail_opt {
+        Some(tail) if tail.len() >= 6 && tail.chars().any(|c| c.is_ascii_digit()) => false,
+        Some(tail) if tail.len() >= 8 => false,
+        _ => true,
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +1124,64 @@ mod tests {
         ));
         assert!(out.contains(r#"<a href="/notes/1">Note</a>"#));
         assert!(out.contains(r#"<a href="/_cercis/auth/ui">Login</a>"#));
+    }
+
+    #[test]
+    fn html_cdn_path_inspector_catches_wrong_slug_local_paths_and_missing_files() {
+        let dist_files: BTreeSet<String> = [
+            "index.html".to_owned(),
+            "assets/index-B2QjNjt9.js".to_owned(),
+            "assets/style-98abcdef.css".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+
+        // 1. Valid HTML using exact per-app CDN URL (`https://cos-sh.tiye.me/cercis/notes/...`) passes!
+        let good_html = r#"<!doctype html><html><head>
+<link rel="preconnect" href="https://cos-sh.tiye.me">
+<link rel="stylesheet" crossorigin href="https://cos-sh.tiye.me/cercis/notes/assets/style-98abcdef.css">
+<script type="module" crossorigin src="https://cos-sh.tiye.me/cercis/notes/assets/index-B2QjNjt9.js"></script>
+</head><body><a href="/_cercis/auth/ui">Login</a></body></html>"#;
+        let ok_rep = inspect_html_cdn_paths(
+            &[("index.html".into(), good_html.into())],
+            &dist_files,
+            "notes",
+            "https://cos-sh.tiye.me/cercis/notes/",
+            "https://cos-sh.tiye.me",
+            Some("https://tiye-cn-1306748783.cos.ap-shanghai.myqcloud.com"),
+            "cercis/",
+            false,
+        );
+        assert!(ok_rep.ok, "expected ok report: {ok_rep:?}");
+        assert_eq!(ok_rep.verified_cdn_refs.len(), 2);
+        assert!(ok_rep.unhashed_cdn_assets.is_empty());
+
+        // 2. Wrong app slug (`other-app`), local relative path (`/assets/...`), and missing file are all caught!
+        let bad_html = r#"<!doctype html><html><head>
+<link rel="stylesheet" href="/assets/style-98abcdef.css">
+<script type="module" src="https://cos-sh.tiye.me/cercis/other-app/assets/index-B2QjNjt9.js"></script>
+<script type="module" src="https://cos-sh.tiye.me/cercis/notes/assets/stale-deleted.js"></script>
+</head></html>"#;
+        let bad_rep = inspect_html_cdn_paths(
+            &[("index.html".into(), bad_html.into())],
+            &dist_files,
+            "notes",
+            "https://cos-sh.tiye.me/cercis/notes/",
+            "https://cos-sh.tiye.me",
+            Some("https://tiye-cn-1306748783.cos.ap-shanghai.myqcloud.com"),
+            "cercis/",
+            false,
+        );
+        assert!(!bad_rep.ok);
+        assert_eq!(bad_rep.issues.len(), 3);
+        assert_eq!(
+            bad_rep.issues[0].kind,
+            HtmlPathIssueKind::LocalPathInsteadOfCdn
+        );
+        assert_eq!(bad_rep.issues[1].kind, HtmlPathIssueKind::WrongCdnAppPrefix);
+        assert_eq!(
+            bad_rep.issues[2].kind,
+            HtmlPathIssueKind::MissingAssetOnDisk
+        );
     }
 }

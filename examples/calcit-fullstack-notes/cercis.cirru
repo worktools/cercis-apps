@@ -5,7 +5,7 @@
     :name "|Calcit Full-Stack Notes"
     :api-prefix |/api/
   :build $ {}
-    :frontend-cmd "|calcit calcit.cirru --entry web js && npx vite build"
+    :frontend-cmd "|calcit calcit.cirru --entry web js && npx vite build --base=${VITE_BASE_URL:-/}"
     :frontend-dir |dist
     :wasm-cmd "|calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
     :wasm-file |build/program.wasm

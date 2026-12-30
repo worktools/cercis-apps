@@ -23,8 +23,9 @@ pub mod testing;
 
 pub use cos::{
     CosCdnConfig, CosPresignedUpload, DEFAULT_COS_BUCKET, DEFAULT_COS_PREFIX, DEFAULT_COS_REGION,
-    DEFAULT_COS_SUBACCOUNT, ServerFileConfig, encode_object_key_path, normalize_cos_prefix,
-    rewrite_html_cdn_assets, sanitize_relative_asset_path,
+    DEFAULT_COS_SUBACCOUNT, HtmlCdnCheckReport, HtmlPathIssue, HtmlPathIssueKind, ServerFileConfig,
+    encode_object_key_path, format_cdn_build_guidance, inspect_html_cdn_paths,
+    normalize_cos_prefix, rewrite_html_cdn_assets, sanitize_relative_asset_path,
 };
 
 pub use testing::{

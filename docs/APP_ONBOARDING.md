@@ -183,27 +183,40 @@ cercis rev pin notes 4
 cercis rev delete notes 3
 ```
 
-## 8. 前端静态资源 COS / CDN（`/cercis/`）授权直传
+## 8. 前端静态资源 COS / CDN（`/cercis/<slug>/`）授权直传与路径预检
 
-当服务端 `config.cirru` 配置好腾讯云 COS 子账号密钥后，密钥始终只保留在服务端，本地 CLI 通过服务端签发的短期预签名 `PUT` 地址（限定在 `/cercis/apps/<slug>/...` 路径下）直传对象存储：
+平台全局共享同一个对象存储桶（`tiye-cn-1306748783`）与全局 CDN 域名（如 `https://cos-sh.tiye.me`），并在 `/cercis/` 下按应用自动隔离路径为 **`cercis/<slug>/...`**（对应完整 CDN 前缀 `https://cos-sh.tiye.me/cercis/<slug>/`）。
+
+本地构建前端时，`dist/index.html` 直接引用该应用的 CDN 地址，CLI 在上传前会自动校验 HTML 中的资源路径，防止漏配 `VITE_BASE_URL`、写错其他应用 slug 或缺漏构建产物导致线上 404：
 
 ```bash
-# 1. 查看服务端 COS / CDN 配置就绪状态与配置文件路径
-cercis cdn status
+# 1. 查看平台全局 CDN 状态及当前应用的专属 CDN 地址与构建配置指引
+cercis cdn status --slug notes
+cercis cdn guide notes
 
-# 2. 向服务端请求某个文件或目录的预签名授权上传地址（COS v5 q-sign-algorithm=sha1）
-cercis cdn presign notes ./dist --scope v1
-cercis cdn presign notes ./dist/assets/index.js --format json
+# 2. 本地构建并在上传前执行 HTML 资源路径与产物完整性预检
+VITE_BASE_URL="https://cos-sh.tiye.me/cercis/notes/" npx vite build --base="https://cos-sh.tiye.me/cercis/notes/"
+cercis cdn check notes --dir .
 
-# 3. 向已获取的预签名授权地址直接推送本地文件
+# 3. 向服务端申请 /cercis/<slug>/ 下的短期预签名 PUT 地址并直传文件
+cercis cdn presign notes ./dist/assets/index.js
 cercis cdn put "<upload_url>" ./dist/assets/index.js
 
-# 4. 一步完成请求授权地址 + 并发推送（已上传过相同 SHA-256 的文件自动跳过）
+# 4. 一步完成“HTML 路径预检 + 申请授权地址 + 并发推送静态资源（相同 SHA-256 自动跳过）”
 cercis cdn push notes ./dist
 
-# 5. cercis deploy 自动卸载：当服务端 COS 就绪时，cercis deploy 自动将非 HTML 静态资源直传 CDN，
-#    应用同域 index.html 自动改写静态资源引用至 CDN 地址（未配置密钥前自动回退本地静态包，也可传 --no-cdn 跳过）
+# 5. cercis deploy 全自动闭环：
+#    执行 :frontend-cmd 时自动注入 VITE_BASE_URL="https://cos-sh.tiye.me/cercis/<slug>/"，
+#    自动校验 dist/index.html 的 CDN 引用路径并将非 HTML 静态资源直传至 /cercis/<slug>/
 cercis deploy --dir .
+```
+
+在 `cercis.cirru` 中推荐将 `:frontend-cmd` 写为：
+
+```cirru
+:build $ {}
+  :frontend-cmd "|calcit calcit.cirru --entry web js && npx vite build --base=${VITE_BASE_URL:-/}"
+  :frontend-dir |dist
 ```
 
 前端页面也可将 `window.onerror` / `unhandledrejection` 上报至同域内置端点 `POST /_cercis/telemetry/error`（JSON `{"message":"...","path":location.pathname}`），错误会与后端 WASI 5xx / Trap 一并出现在 `cercis errors <slug>` 及管理控制台中。

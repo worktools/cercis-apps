@@ -1488,12 +1488,13 @@ async fn api_deploy_revision(
         None
     };
 
-    // 1b. Validate or inherit COS/CDN offloaded frontend asset mapping (`rel_path` -> `cercis/apps/<slug>/...`).
+    // 1b. Validate or inherit COS/CDN offloaded frontend asset mapping (`rel_path` -> `cercis/<slug>/...`).
     let cos_prefix = state
         .load_cos_config()
         .map(|c| c.normalized_prefix())
         .unwrap_or_else(|_| cercis_core::DEFAULT_COS_PREFIX.to_owned());
-    let allowed_app_prefix = format!("{cos_prefix}apps/{}/", app.slug);
+    let allowed_app_prefix = format!("{cos_prefix}{}/", app.slug);
+    let legacy_app_prefix = format!("{cos_prefix}apps/{}/", app.slug);
     let cdn_assets = if !req.cdn_assets.is_empty() {
         let mut clean_map = BTreeMap::new();
         for (rel_raw, key_raw) in &req.cdn_assets {
@@ -1505,7 +1506,9 @@ async fn api_deploy_revision(
                 Ok(k) => k,
                 Err(e) => return error_response(e),
             };
-            if !clean_key.starts_with(&allowed_app_prefix) {
+            if !clean_key.starts_with(&allowed_app_prefix)
+                && !clean_key.starts_with(&legacy_app_prefix)
+            {
                 return error_response(CercisError::bad_request(format!(
                     "cdn_assets object key '{clean_key}' must reside under '{allowed_app_prefix}'"
                 )));
@@ -2117,9 +2120,21 @@ async fn api_global_errors(
     into_api_resp(res, StatusCode::OK)
 }
 
-// --- Tencent COS (`/cercis/`) Presigned Upload & CDN Endpoints ---
+// --- Tencent COS (`/cercis/<slug>/`) Presigned Upload & CDN Endpoints ---
 
-async fn api_cdn_status(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct CdnStatusQuery {
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn api_cdn_status(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<CdnStatusQuery>,
+) -> Response {
     let res = (|| -> ApiResult<_> {
         let _ = authenticate_user(&state, &headers)?;
         let cos = state.load_cos_config()?;
@@ -2128,6 +2143,18 @@ async fn api_cdn_status(State(state): State<Arc<ServerState>>, headers: HeaderMa
             .ok()
             .map(|(origin, _)| origin);
         let cdn_base_url = cos.resolve_public_base_url().ok();
+        let (app_prefix, app_cdn_base_url) = if let Some(slug) = query
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = cos.app_object_prefix(slug, query.scope.as_deref())?;
+            let u = cos.app_cdn_base_url(slug, query.scope.as_deref())?;
+            (Some(p), Some(u))
+        } else {
+            (None, None)
+        };
         Ok(serde_json::json!({
             "ok": true,
             "ready": cos.is_ready(),
@@ -2138,6 +2165,8 @@ async fn api_cdn_status(State(state): State<Arc<ServerState>>, headers: HeaderMa
             "subaccount": cos.subaccount,
             "cdn_base_url": cdn_base_url,
             "upload_origin": upload_origin,
+            "app_prefix": app_prefix,
+            "app_cdn_base_url": app_cdn_base_url,
             "has_secret_id": !cos.secret_id.trim().is_empty(),
             "has_secret_key": !cos.secret_key.trim().is_empty(),
             "presign_ttl_secs": cos.presign_ttl_secs,
@@ -2210,15 +2239,24 @@ async fn api_app_cdn_presign(
     }
 
     let now = now_ms();
-    let raw_scope = req
+    let scope_clean_opt = match req
         .scope
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("manual-{now}"));
-    let scope_clean = match sanitize_relative_asset_path(&raw_scope) {
-        Ok(s) => s,
+    {
+        Some(raw_sc) => match sanitize_relative_asset_path(raw_sc) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(e),
+        },
+        None => None,
+    };
+    let app_prefix = match cos.app_object_prefix(&app.slug, scope_clean_opt.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    let app_cdn_base = match cos.app_cdn_base_url(&app.slug, scope_clean_opt.as_deref()) {
+        Ok(u) => u,
         Err(e) => return error_response(e),
     };
     let public_base = match cos.resolve_public_base_url() {
@@ -2232,7 +2270,10 @@ async fn api_app_cdn_presign(
             Ok(p) => p,
             Err(e) => return error_response(e),
         };
-        let subpath = format!("apps/{}/{scope_clean}/{rel_path}", app.slug);
+        let subpath = match &scope_clean_opt {
+            Some(sc) => format!("{}/{sc}/{rel_path}", app.slug),
+            None => format!("{}/{rel_path}", app.slug),
+        };
         let ctype = f
             .content_type
             .as_deref()
@@ -2289,14 +2330,16 @@ async fn api_app_cdn_presign(
         user.id,
         Some(&app.slug),
         "cdn.presign",
-        &scope_clean,
+        &app_prefix,
         format!("files={}", items.len()),
     );
 
     Json(serde_json::json!({
         "ok": true,
         "slug": app.slug,
-        "scope": scope_clean,
+        "scope": scope_clean_opt,
+        "app_prefix": app_prefix,
+        "app_cdn_base_url": app_cdn_base,
         "bucket": cos.bucket,
         "region": cos.region,
         "prefix": cos.normalized_prefix(),
@@ -2338,14 +2381,15 @@ async fn api_app_cdn_confirm(
         .load_cos_config()
         .map(|c| c.normalized_prefix())
         .unwrap_or_else(|_| cercis_core::DEFAULT_COS_PREFIX.to_owned());
-    let allowed_prefix = format!("{cos_prefix}apps/{}/", app.slug);
+    let allowed_prefix = format!("{cos_prefix}{}/", app.slug);
+    let legacy_prefix = format!("{cos_prefix}apps/{}/", app.slug);
     let mut pairs = Vec::with_capacity(req.uploads.len());
     for item in req.uploads {
         let clean_key = match sanitize_relative_asset_path(&item.object_key) {
             Ok(k) => k,
             Err(e) => return error_response(e),
         };
-        if !clean_key.starts_with(&allowed_prefix) {
+        if !clean_key.starts_with(&allowed_prefix) && !clean_key.starts_with(&legacy_prefix) {
             return error_response(CercisError::bad_request(format!(
                 "object_key '{clean_key}' must start with '{allowed_prefix}'"
             )));

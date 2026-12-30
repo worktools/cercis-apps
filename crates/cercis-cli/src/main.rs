@@ -3,7 +3,7 @@
 //! snapshot packaging & deployment, CoW preview verification, and `--format json`
 //! output for local AI coding agents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -13,8 +13,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use cercis_core::{
     AppApiProtect, AppAuthMode, AppMemberRole, BehaviorScenario, CercisManifest,
     ManifestAppSection, ManifestAuthSection, ManifestBuildSection, ManifestRuntimeSection,
-    ManifestTestSection, MigrationScript, eval_behavior_assertion, interpolate_json_value,
-    interpolate_vars, json_partial_match, resolve_json_path, sha256_hex,
+    ManifestTestSection, MigrationScript, eval_behavior_assertion, format_cdn_build_guidance,
+    inspect_html_cdn_paths, interpolate_json_value, interpolate_vars, json_partial_match,
+    resolve_json_path, sha256_hex,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
@@ -210,6 +211,12 @@ enum Commands {
         /// Skip offloading static frontend assets to COS/CDN even when configured on the server.
         #[arg(long)]
         no_cdn: bool,
+        /// Optional subdirectory under `/cercis/<slug>/` for static assets (defaults to `/cercis/<slug>/`).
+        #[arg(long)]
+        cdn_scope: Option<String>,
+        /// Allow local relative asset paths in `dist/index.html` (relying on gateway rewrite instead of strict CDN URLs).
+        #[arg(long)]
+        allow_local_html_paths: bool,
         /// Preview TTL in hours before automatic CoW branch GC (0 = no expiry).
         #[arg(long, default_value_t = 72)]
         ttl_hours: u64,
@@ -400,13 +407,40 @@ enum DbCommand {
 
 #[derive(Debug, Subcommand)]
 enum CdnCommand {
-    /// Show server COS/CDN (`/cercis/`) configuration status and `config.cirru` location.
-    Status,
-    /// Request authorized presigned `PUT` URL(s) from the server for a local file or directory.
+    /// Show global server COS/CDN (`/cercis/`) status and optional per-app CDN path.
+    Status {
+        /// Optional application slug to also display `/cercis/<slug>/` base URL.
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Print per-application CDN base URL (`https://<cdn>/cercis/<slug>/`) and Vite / HTML build guidance.
+    #[command(visible_alias = "info")]
+    Guide {
+        /// Application slug (inferred from `cercis.cirru` in `--dir` when omitted).
+        slug: Option<String>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Validate local built `dist/*.html` asset URLs against the app's `/cercis/<slug>/` CDN path before uploading.
+    Check {
+        /// Application slug (inferred from `cercis.cirru` in `--dir` when omitted).
+        slug: Option<String>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        frontend_dir: Option<PathBuf>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        allow_local_html_paths: bool,
+    },
+    /// Request authorized presigned `PUT` URL(s) from the server for a local file or directory under `/cercis/<slug>/`.
     Presign {
         slug: String,
         path: PathBuf,
-        /// Optional subpath under `cercis/apps/<slug>/` (defaults to `manual-<timestamp>`).
+        /// Optional subpath under `cercis/<slug>/`.
         #[arg(long)]
         scope: Option<String>,
         #[arg(long)]
@@ -423,17 +457,21 @@ enum CdnCommand {
         #[arg(long)]
         cache_control: Option<String>,
     },
-    /// Request authorized URLs from the server and push a local file or directory to COS/CDN.
+    /// Validate HTML references, request authorized URLs, and push static assets to `/cercis/<slug>/` on COS/CDN.
     Push {
         slug: String,
         path: PathBuf,
-        /// Optional subpath under `cercis/apps/<slug>/` (defaults to content-hash or `manual-<timestamp>`).
+        /// Optional subpath under `cercis/<slug>/`.
         #[arg(long)]
         scope: Option<String>,
         #[arg(long)]
         ttl_secs: Option<u64>,
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        skip_html_check: bool,
+        #[arg(long)]
+        allow_local_html_paths: bool,
     },
 }
 
@@ -1114,6 +1152,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             skip_test,
             allow_destructive,
             no_cdn,
+            cdn_scope,
+            allow_local_html_paths,
             ttl_hours,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
@@ -1126,6 +1166,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
                 .ok_or("missing app slug: pass --slug <slug> or add cercis.cirru / cercis.toml")?;
 
+            // Query server global COS/CDN status upfront so `:frontend-cmd` automatically receives
+            // `VITE_BASE_URL` / `CERCIS_CDN_BASE_URL` (`https://<cdn>/cercis/<slug>/`) during build!
+            let cdn_ctx = if !*no_cdn {
+                fetch_app_cdn_context(&auth, &app_slug, cdn_scope.as_deref()).await
+            } else {
+                None
+            };
+
             if !*skip_test
                 && let Some(m) = &manifest
                 && let Some(cmd) = &m.test.local_cmd
@@ -1135,7 +1183,24 @@ async fn run(cli: Cli) -> Result<(), String> {
 
             if !*skip_build && let Some(m) = &manifest {
                 if let Some(cmd) = &m.build.frontend_cmd {
-                    run_local_shell_cmd(dir, "build", cmd, &[], format == OutputFormat::Json)?;
+                    let mut fe_envs: Vec<(&str, &str)> = Vec::new();
+                    let inherited_vite = std::env::var("VITE_BASE_URL").ok();
+                    if let Some(ctx) = &cdn_ctx {
+                        if inherited_vite.as_deref().is_none_or(str::is_empty) {
+                            fe_envs.push(("VITE_BASE_URL", ctx.app_cdn_base_url.as_str()));
+                        }
+                        fe_envs.push(("CERCIS_CDN_BASE_URL", ctx.app_cdn_base_url.as_str()));
+                        if format != OutputFormat::Json {
+                            eprintln!(
+                                "cdn-build: VITE_BASE_URL={}",
+                                inherited_vite
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&ctx.app_cdn_base_url)
+                            );
+                        }
+                    }
+                    run_local_shell_cmd(dir, "build", cmd, &fe_envs, format == OutputFormat::Json)?;
                 }
                 if let Some(cmd) = &m.build.wasm_cmd {
                     run_local_shell_cmd(dir, "build", cmd, &[], format == OutputFormat::Json)?;
@@ -1211,7 +1276,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                         &auth,
                         &app_slug,
                         &fe_path,
-                        !*no_cdn,
+                        cdn_ctx.as_ref(),
+                        cdn_scope.as_deref(),
+                        *allow_local_html_paths,
                         format == OutputFormat::Json,
                     )
                     .await?
@@ -1806,22 +1873,125 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
 
         Commands::Cdn { command } => match command {
-            CdnCommand::Status => {
+            CdnCommand::Status { slug } => {
                 let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-                let res = auth
-                    .api_json(reqwest::Method::GET, "/api/v1/cdn/status", None)
-                    .await?;
+                let url = match slug {
+                    Some(s) => format!("/api/v1/cdn/status?slug={s}"),
+                    None => "/api/v1/cdn/status".to_owned(),
+                };
+                let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
                 let ready = res["ready"].as_bool().unwrap_or(false);
                 let bucket = res["bucket"].as_str().unwrap_or("-");
                 let region = res["region"].as_str().unwrap_or("-");
                 let prefix = res["prefix"].as_str().unwrap_or("-");
                 let sub = res["subaccount"].as_str().unwrap_or("-");
                 let cdn_base = res["cdn_base_url"].as_str().unwrap_or("-");
-                let cfg_file = res["config_file"].as_str().unwrap_or("-");
-                let summary = format!(
-                    "ready:       {ready}\nbucket:      {bucket} ({region})\nprefix:      {prefix}\nsubaccount:  {sub}\ncdn_base:    {cdn_base}\nconfig_file: {cfg_file}"
+                let mut summary = format!(
+                    "ready:       {ready}\nbucket:      {bucket} ({region})\nprefix:      {prefix}\nsubaccount:  {sub}\ncdn_base:    {cdn_base}"
                 );
+                if let Some(app_url) = res["app_cdn_base_url"].as_str() {
+                    summary.push_str(&format!("\napp_cdn_url: {app_url}"));
+                }
                 print_output(format, &res, &summary);
+            }
+            CdnCommand::Guide { slug, dir, scope } => {
+                let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+                let manifest = CercisManifest::load_from_dir(dir)
+                    .map_err(|e| e.to_string())?
+                    .map(|(_, m)| m);
+                let app_slug = slug
+                    .clone()
+                    .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
+                    .ok_or("missing app slug: pass `cercis cdn guide <slug>` or run in a directory with cercis.cirru")?;
+                let mut q = format!("/api/v1/cdn/status?slug={app_slug}");
+                if let Some(sc) = scope {
+                    q.push_str(&format!("&scope={sc}"));
+                }
+                let res = auth.api_json(reqwest::Method::GET, &q, None).await?;
+                let app_cdn_url = res["app_cdn_base_url"]
+                    .as_str()
+                    .unwrap_or("https://cos-sh.tiye.me/cercis/")
+                    .to_owned();
+                let guide_text = format_cdn_build_guidance(&app_slug, &app_cdn_url);
+                let json_out = serde_json::json!({
+                    "ok": true,
+                    "ready": res["ready"],
+                    "slug": app_slug,
+                    "bucket": res["bucket"],
+                    "app_prefix": res["app_prefix"],
+                    "app_cdn_base_url": app_cdn_url,
+                    "vite_base_url_env": format!("VITE_BASE_URL={app_cdn_url}"),
+                    "guidance": guide_text,
+                });
+                print_output(format, &json_out, &guide_text);
+            }
+            CdnCommand::Check {
+                slug,
+                dir,
+                frontend_dir,
+                scope,
+                allow_local_html_paths,
+            } => {
+                let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+                let manifest = CercisManifest::load_from_dir(dir)
+                    .map_err(|e| e.to_string())?
+                    .map(|(_, m)| m);
+                let app_slug = slug
+                    .clone()
+                    .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
+                    .ok_or("missing app slug: pass `cercis cdn check <slug>` or run in a directory with cercis.cirru")?;
+                let fe_dir = frontend_dir
+                    .clone()
+                    .or_else(|| {
+                        manifest
+                            .as_ref()
+                            .and_then(|m| m.build.frontend_dir.as_ref())
+                            .map(|p| dir.join(p))
+                    })
+                    .unwrap_or_else(|| dir.join("dist"));
+                if !fe_dir.is_dir() {
+                    return Err(format!(
+                        "frontend build directory '{}' does not exist (build your frontend first)",
+                        fe_dir.display()
+                    ));
+                }
+                let mut q = format!("/api/v1/cdn/status?slug={app_slug}");
+                if let Some(sc) = scope {
+                    q.push_str(&format!("&scope={sc}"));
+                }
+                let st = auth.api_json(reqwest::Method::GET, &q, None).await?;
+                let expected_base = st["app_cdn_base_url"].as_str().unwrap_or("").to_owned();
+                let cdn_origin = st["cdn_base_url"].as_str().unwrap_or("").to_owned();
+                let upload_origin = st["upload_origin"].as_str().map(str::to_owned);
+                let prefix = st["prefix"].as_str().unwrap_or("cercis/");
+
+                let all_files = collect_local_asset_files(&fe_dir)?;
+                let report = check_local_files_html_cdn(
+                    &all_files,
+                    &app_slug,
+                    &expected_base,
+                    &cdn_origin,
+                    upload_origin.as_deref(),
+                    prefix,
+                    *allow_local_html_paths,
+                )?;
+                if !report.ok {
+                    return Err(format_html_check_failure(&report));
+                }
+                let mut lines = vec![format!(
+                    "✓ CDN HTML path check passed for '{app_slug}' ({} HTML file(s), {} verified CDN asset reference(s))",
+                    report.html_files_checked,
+                    report.verified_cdn_refs.len()
+                )];
+                lines.push(format!("  app_cdn_url: {}", report.expected_cdn_base_url));
+                if !report.unhashed_cdn_assets.is_empty() && scope.is_none() {
+                    lines.push(format!(
+                        "  tip: unhashed filename(s) {:?} detected under shared /cercis/{app_slug}/; prefer Vite content-hashed output or pass --scope <tag>",
+                        report.unhashed_cdn_assets
+                    ));
+                }
+                let val = serde_json::to_value(&report).unwrap_or_default();
+                print_output(format, &val, &lines.join("\n"));
             }
             CdnCommand::Presign {
                 slug,
@@ -1860,6 +2030,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                     )
                     .await?;
                 let mut lines = Vec::new();
+                if let Some(app_url) = res["app_cdn_base_url"].as_str() {
+                    lines.push(format!("app_cdn_url: {app_url}"));
+                }
                 if let Some(items) = res["items"].as_array() {
                     for it in items {
                         let p = it["path"].as_str().unwrap_or("-");
@@ -1919,30 +2092,58 @@ async fn run(cli: Cli) -> Result<(), String> {
                 scope,
                 ttl_secs,
                 force,
+                skip_html_check,
+                allow_local_html_paths,
             } => {
                 let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-                let files = collect_local_asset_files(path)?;
-                if files.is_empty() {
+                let all_files = collect_local_asset_files(path)?;
+                if all_files.is_empty() {
                     return Err(format!("no files found in '{}'", path.display()));
                 }
-                let effective_scope = scope
-                    .clone()
-                    .unwrap_or_else(|| compute_bundle_scope(&files));
+                let has_html = all_files.iter().any(|f| f.rel_path.ends_with(".html"));
+                let static_files: Vec<_> = if has_html {
+                    if !*skip_html_check
+                        && let Some(ctx) =
+                            fetch_app_cdn_context(&auth, slug, scope.as_deref()).await
+                    {
+                        let report = check_local_files_html_cdn(
+                            &all_files,
+                            slug,
+                            &ctx.app_cdn_base_url,
+                            &ctx.cdn_origin,
+                            ctx.upload_origin.as_deref(),
+                            &ctx.prefix,
+                            *allow_local_html_paths,
+                        )?;
+                        if !report.ok {
+                            return Err(format_html_check_failure(&report));
+                        }
+                    }
+                    all_files
+                        .into_iter()
+                        .filter(|f| !f.rel_path.ends_with(".html"))
+                        .collect()
+                } else {
+                    all_files
+                };
+                if static_files.is_empty() {
+                    return Err("no non-HTML static assets to push (HTML entry files are served directly by Cercis app domain)".into());
+                }
                 let pushed = presign_and_upload_files(
                     &auth,
                     slug,
-                    &effective_scope,
-                    &files,
+                    scope.as_deref(),
+                    &static_files,
                     *ttl_secs,
                     *force,
                 )
                 .await?;
                 let mut lines = vec![format!(
-                    "pushed {} file(s) ({} uploaded, {} cached) to scope '{}'",
-                    files.len(),
+                    "pushed {} static file(s) ({} uploaded, {} cached) -> {}",
+                    static_files.len(),
                     pushed.uploaded_count,
                     pushed.cached_count,
-                    effective_scope
+                    pushed.app_cdn_base_url
                 )];
                 for item in &pushed.items {
                     if let Some(cdn_url) = item["cdn_url"].as_str() {
@@ -2031,7 +2232,7 @@ fn build_template_manifest(slug: &str, template: InitTemplateArg) -> CercisManif
             },
             build: ManifestBuildSection {
                 frontend_cmd: Some(
-                    "mkdir -p dist/js-out && calcit --emit-path dist/js-out calcit.cirru --entry web js && cp index.html main.mjs dist/".into(),
+                    "calcit calcit.cirru --entry web js && npx vite build --base=${VITE_BASE_URL:-/}".into(),
                 ),
                 frontend_dir: Some("dist".into()),
                 wasm_cmd: Some(
@@ -2436,11 +2637,92 @@ struct LocalAssetFile {
 struct CdnPushOutcome {
     uploaded_count: usize,
     cached_count: usize,
-    cdn_base_url: String,
-    prefix: String,
+    app_cdn_base_url: String,
     assets_map: BTreeMap<String, String>,
     items: Vec<serde_json::Value>,
     raw_response: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+struct AppCdnContext {
+    app_cdn_base_url: String,
+    cdn_origin: String,
+    upload_origin: Option<String>,
+    prefix: String,
+}
+
+async fn fetch_app_cdn_context(
+    auth: &ResolvedAuth,
+    slug: &str,
+    scope: Option<&str>,
+) -> Option<AppCdnContext> {
+    let mut url = format!("/api/v1/cdn/status?slug={slug}");
+    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+        url.push_str(&format!("&scope={sc}"));
+    }
+    let st = auth.api_json(reqwest::Method::GET, &url, None).await.ok()?;
+    if !st["ready"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let app_cdn_base_url = st["app_cdn_base_url"].as_str()?.to_owned();
+    let cdn_origin = st["cdn_base_url"].as_str().unwrap_or("").to_owned();
+    let upload_origin = st["upload_origin"].as_str().map(str::to_owned);
+    let prefix = st["prefix"].as_str().unwrap_or("cercis/").to_owned();
+    Some(AppCdnContext {
+        app_cdn_base_url,
+        cdn_origin,
+        upload_origin,
+        prefix,
+    })
+}
+
+fn check_local_files_html_cdn(
+    all_files: &[LocalAssetFile],
+    app_slug: &str,
+    expected_cdn_base_url: &str,
+    cdn_origin: &str,
+    upload_origin: Option<&str>,
+    prefix: &str,
+    allow_local_paths: bool,
+) -> Result<cercis_core::HtmlCdnCheckReport, String> {
+    let dist_set: BTreeSet<String> = all_files.iter().map(|f| f.rel_path.clone()).collect();
+    let mut html_pairs = Vec::new();
+    for f in all_files {
+        if f.rel_path.ends_with(".html") {
+            let src = std::str::from_utf8(&f.bytes)
+                .map_err(|e| format!("HTML file '{}' is not valid UTF-8: {e}", f.rel_path))?;
+            html_pairs.push((f.rel_path.clone(), src.to_owned()));
+        }
+    }
+    Ok(inspect_html_cdn_paths(
+        &html_pairs,
+        &dist_set,
+        app_slug,
+        expected_cdn_base_url,
+        cdn_origin,
+        upload_origin,
+        prefix,
+        allow_local_paths,
+    ))
+}
+
+fn format_html_check_failure(report: &cercis_core::HtmlCdnCheckReport) -> String {
+    let mut msg = format!(
+        "前端 HTML 路径检查未通过（应用 '{}'，期望 CDN 路径前缀 '{}'）：\n",
+        report.app_slug, report.expected_cdn_base_url
+    );
+    for issue in &report.issues {
+        msg.push_str(&format!("  ✗ {}\n", issue.message));
+    }
+    msg.push('\n');
+    msg.push_str(&format_cdn_build_guidance(
+        &report.app_slug,
+        &report.expected_cdn_base_url,
+    ));
+    msg.push_str(
+        "\n  • 若本次确需跳过 CDN 使用本地静态包，请传 `--no-cdn`（或传 `--allow-local-html-paths` 由网关兜底改写）。",
+    );
+    msg
 }
 
 fn collect_local_asset_files(target: &Path) -> Result<Vec<LocalAssetFile>, String> {
@@ -2515,18 +2797,6 @@ fn collect_dir_assets_rec(
     Ok(())
 }
 
-fn compute_bundle_scope(files: &[LocalAssetFile]) -> String {
-    let mut acc = String::new();
-    for f in files {
-        acc.push_str(&f.rel_path);
-        acc.push(':');
-        acc.push_str(&f.sha256);
-        acc.push('\n');
-    }
-    let digest = sha256_hex(acc.as_bytes());
-    format!("fe-{}", &digest[..16])
-}
-
 fn pack_selected_files_to_tar_gz(files: &[LocalAssetFile]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
@@ -2581,7 +2851,7 @@ async fn put_bytes_to_presigned_url(
 async fn presign_and_upload_files(
     auth: &ResolvedAuth,
     slug: &str,
-    scope: &str,
+    scope: Option<&str>,
     files: &[LocalAssetFile],
     ttl_secs: Option<u64>,
     force: bool,
@@ -2669,13 +2939,10 @@ async fn presign_and_upload_files(
             .await;
     }
 
-    let cdn_base_url = presign_res["cdn_base_url"]
+    let app_cdn_base_url = presign_res["app_cdn_base_url"]
         .as_str()
+        .or_else(|| presign_res["cdn_base_url"].as_str())
         .unwrap_or("")
-        .to_owned();
-    let prefix = presign_res["prefix"]
-        .as_str()
-        .unwrap_or("cercis/")
         .to_owned();
     let raw_response = serde_json::json!({
         "ok": true,
@@ -2683,66 +2950,74 @@ async fn presign_and_upload_files(
         "scope": scope,
         "uploaded_count": uploaded_count,
         "cached_count": cached_count,
-        "cdn_base_url": cdn_base_url,
+        "app_cdn_base_url": app_cdn_base_url,
         "items": items,
     });
     Ok(CdnPushOutcome {
         uploaded_count,
         cached_count,
-        cdn_base_url,
-        prefix,
+        app_cdn_base_url,
         assets_map,
         items,
         raw_response,
     })
 }
 
-/// Package `fe_path` for `cercis deploy`: when COS/CDN is configured on the server and `enable_cdn`
-/// is true, automatically uploads all non-HTML static assets to `/cercis/apps/<slug>/fe-<hash>/...`
-/// via server-issued presigned URLs and packs only `.html` entry files into `frontend_tar_gz_b64`.
-/// Falls back transparently to inline `tar.gz` packaging when COS credentials are not yet configured.
+/// Package `fe_path` for `cercis deploy`: when global COS/CDN is active (`cdn_ctx.is_some()`),
+/// validates that local `.html` files reference the application's exact `/cercis/<slug>/` CDN URL
+/// (catching wrong slugs, missing dist files, or unrewritten local paths BEFORE upload), then pushes
+/// non-HTML static assets to `/cercis/<slug>/...` and packs `.html` entry files into `frontend_tar_gz_b64`.
 async fn prepare_frontend_for_deploy(
     auth: &ResolvedAuth,
     slug: &str,
     fe_path: &Path,
-    enable_cdn: bool,
+    cdn_ctx: Option<&AppCdnContext>,
+    cdn_scope: Option<&str>,
+    allow_local_html_paths: bool,
     quiet_stdout: bool,
 ) -> Result<(Option<String>, BTreeMap<String, String>), String> {
-    if enable_cdn {
+    if let Some(ctx) = cdn_ctx {
         let all_files = collect_local_asset_files(fe_path)?;
+        let report = check_local_files_html_cdn(
+            &all_files,
+            slug,
+            &ctx.app_cdn_base_url,
+            &ctx.cdn_origin,
+            ctx.upload_origin.as_deref(),
+            &ctx.prefix,
+            allow_local_html_paths,
+        )?;
+        if !report.ok {
+            return Err(format_html_check_failure(&report));
+        }
+        if !quiet_stdout && !report.unhashed_cdn_assets.is_empty() && cdn_scope.is_none() {
+            eprintln!(
+                "cdn-tip: unhashed asset filename(s) {:?} uploaded under shared /cercis/{slug}/; prefer Vite content-hashed output or --cdn-scope <tag>",
+                report.unhashed_cdn_assets
+            );
+        }
+
         let (html_files, static_files): (Vec<_>, Vec<_>) = all_files
             .into_iter()
             .partition(|f| f.rel_path.ends_with(".html"));
         if !static_files.is_empty() {
-            let scope = compute_bundle_scope(&static_files);
-            match presign_and_upload_files(auth, slug, &scope, &static_files, None, false).await {
-                Ok(pushed) => {
-                    if !quiet_stdout {
-                        eprintln!(
-                            "cdn: offloaded {} static asset(s) ({} uploaded, {} cached) -> {}/{}apps/{slug}/{scope}/",
-                            static_files.len(),
-                            pushed.uploaded_count,
-                            pushed.cached_count,
-                            pushed.cdn_base_url.trim_end_matches('/'),
-                            pushed.prefix
-                        );
-                    }
-                    let html_b64 = if html_files.is_empty() {
-                        None
-                    } else {
-                        Some(BASE64_STD.encode(pack_selected_files_to_tar_gz(&html_files)?))
-                    };
-                    return Ok((html_b64, pushed.assets_map));
-                }
-                Err(err)
-                    if err.contains("503")
-                        || err.contains("E_COS_NOT_CONFIGURED")
-                        || err.contains("404") =>
-                {
-                    // COS credentials not filled into server `config.cirru` yet; fall back cleanly.
-                }
-                Err(err) => return Err(err),
+            let pushed =
+                presign_and_upload_files(auth, slug, cdn_scope, &static_files, None, false).await?;
+            if !quiet_stdout {
+                eprintln!(
+                    "cdn: offloaded {} static asset(s) ({} uploaded, {} cached) -> {}",
+                    static_files.len(),
+                    pushed.uploaded_count,
+                    pushed.cached_count,
+                    pushed.app_cdn_base_url
+                );
             }
+            let html_b64 = if html_files.is_empty() {
+                None
+            } else {
+                Some(BASE64_STD.encode(pack_selected_files_to_tar_gz(&html_files)?))
+            };
+            return Ok((html_b64, pushed.assets_map));
         }
     }
 

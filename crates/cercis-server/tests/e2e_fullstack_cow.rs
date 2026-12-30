@@ -725,26 +725,37 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     );
     std::fs::write(&cfg_file_path, updated_cfg).unwrap();
 
-    let cdn_after = run_cli(&["cdn", "status"]);
+    let cdn_after = run_cli(&["cdn", "status", "--slug", "portal"]);
     assert_eq!(cdn_after["ready"], true);
     assert_eq!(cdn_after["cdn_base_url"], "https://cdn.tiye.test");
+    assert_eq!(cdn_after["app_prefix"], "cercis/portal/");
+    assert_eq!(
+        cdn_after["app_cdn_base_url"],
+        "https://cdn.tiye.test/cercis/portal/"
+    );
 
-    // 6d. Test explicit two-step flow: `cercis cdn presign` -> `cercis cdn put <upload_url> <file>`!
+    // 6c-guide. `cercis cdn guide portal` outputs per-app CDN base URL & VITE_BASE_URL snippet!
+    let cdn_guide = run_cli(&["cdn", "guide", "portal"]);
+    assert_eq!(cdn_guide["ok"], true);
+    assert_eq!(
+        cdn_guide["app_cdn_base_url"],
+        "https://cdn.tiye.test/cercis/portal/"
+    );
+    assert_eq!(
+        cdn_guide["vite_base_url_env"],
+        "VITE_BASE_URL=https://cdn.tiye.test/cercis/portal/"
+    );
+
+    // 6d. Test explicit two-step flow: `cercis cdn presign` -> `cercis cdn put <upload_url> <file>`
+    //     using the canonical per-app path `cercis/<slug>/...`!
     let single_asset = tmp.path().join("logo.svg");
     std::fs::write(&single_asset, "<svg>cercis</svg>").unwrap();
-    let presigned_json = run_cli(&[
-        "cdn",
-        "presign",
-        "portal",
-        single_asset.to_str().unwrap(),
-        "--scope",
-        "manual-v1",
-    ]);
+    let presigned_json = run_cli(&["cdn", "presign", "portal", single_asset.to_str().unwrap()]);
     let item0 = &presigned_json["items"][0];
-    assert_eq!(item0["object_key"], "cercis/apps/portal/manual-v1/logo.svg");
+    assert_eq!(item0["object_key"], "cercis/portal/logo.svg");
     assert_eq!(
         item0["cdn_url"],
-        "https://cdn.tiye.test/cercis/apps/portal/manual-v1/logo.svg"
+        "https://cdn.tiye.test/cercis/portal/logo.svg"
     );
     let upload_url = item0["upload_url"].as_str().unwrap();
     let put_out = run_cli(&["cdn", "put", upload_url, single_asset.to_str().unwrap()]);
@@ -754,19 +765,100 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
         cos_objects
             .lock()
             .unwrap()
-            .contains_key("cercis/apps/portal/manual-v1/logo.svg")
+            .contains_key("cercis/portal/logo.svg")
     );
 
-    // 6e. Test `cercis deploy` automatic CDN offload + HTML rewriting + 307 static redirect!
+    // 6e-1. Pre-upload HTML path check MUST catch & block local unrewritten paths, wrong app slugs,
+    //       and missing dist files BEFORE uploading broken HTML!
+    let fe_bad = tmp.path().join("fe-bad");
+    std::fs::create_dir_all(fe_bad.join("assets")).unwrap();
+    std::fs::write(fe_bad.join("assets/app-1a2b3c4d.js"), "console.log('ok');").unwrap();
+
+    // Case A: Local relative path `/assets/...` instead of `https://cdn.tiye.test/cercis/portal/...` -> rejected with guidance!
+    std::fs::write(
+        fe_bad.join("index.html"),
+        r#"<!doctype html><html><head><script type="module" src="/assets/app-1a2b3c4d.js"></script></head></html>"#,
+    )
+    .unwrap();
+    let bad_local_check = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--profile",
+            "e2e",
+            "--format",
+            "json",
+            "cdn",
+            "check",
+            "portal",
+            "--frontend-dir",
+            fe_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_local_check.status.success(),
+        "unrewritten local HTML asset path must be rejected by cercis cdn check"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_local_check.stdout)
+            .contains("VITE_BASE_URL=\\\"https://cdn.tiye.test/cercis/portal/\\\""),
+        "expected VITE_BASE_URL guidance in error: {}",
+        String::from_utf8_lossy(&bad_local_check.stdout)
+    );
+
+    // Case B: Wrong app slug (`cercis/wrong-app/...`) -> rejected by `cercis deploy` before upload!
+    std::fs::write(
+        fe_bad.join("index.html"),
+        r#"<!doctype html><html><head><script type="module" src="https://cdn.tiye.test/cercis/wrong-app/assets/app-1a2b3c4d.js"></script></head></html>"#,
+    )
+    .unwrap();
+    let bad_slug_deploy = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--profile",
+            "e2e",
+            "--format",
+            "json",
+            "deploy",
+            "--slug",
+            "portal",
+            "--frontend-dir",
+            fe_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_slug_deploy.status.success(),
+        "wrong CDN app path in index.html must block deploy"
+    );
+
+    // 6e-2. Canonical flow: local `dist/index.html` references `https://cdn.tiye.test/cercis/portal/assets/...`,
+    //       passes `cercis cdn check`, and deploys cleanly to `cercis/portal/assets/...`!
     let fe_cdn = tmp.path().join("fe-cdn");
     std::fs::create_dir_all(fe_cdn.join("assets")).unwrap();
     std::fs::write(
         fe_cdn.join("index.html"),
-        r#"<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"><script type="module" src="/assets/app.js"></script></head><body><h1>CDN App</h1></body></html>"#,
+        r#"<!doctype html><html><head><link rel="stylesheet" crossorigin href="https://cdn.tiye.test/cercis/portal/assets/app-9f8e7d6c.css"><script type="module" crossorigin src="https://cdn.tiye.test/cercis/portal/assets/app-9f8e7d6c.js"></script></head><body><h1>CDN App</h1></body></html>"#,
     )
     .unwrap();
-    std::fs::write(fe_cdn.join("assets/app.js"), "console.log('from-cdn');").unwrap();
-    std::fs::write(fe_cdn.join("assets/app.css"), "body{margin:0}").unwrap();
+    std::fs::write(
+        fe_cdn.join("assets/app-9f8e7d6c.js"),
+        "console.log('from-cdn');",
+    )
+    .unwrap();
+    std::fs::write(fe_cdn.join("assets/app-9f8e7d6c.css"), "body{margin:0}").unwrap();
+
+    let check_ok = run_cli(&[
+        "cdn",
+        "check",
+        "portal",
+        "--frontend-dir",
+        fe_cdn.to_str().unwrap(),
+    ]);
+    assert_eq!(check_ok["ok"], true);
+    assert_eq!(check_ok["verified_cdn_refs"].as_array().unwrap().len(), 2);
 
     let dep_cdn = run_cli(&[
         "deploy",
@@ -775,12 +867,18 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
         "--frontend-dir",
         fe_cdn.to_str().unwrap(),
         "--summary",
-        "v3 with COS CDN offload",
+        "v3 with per-app /cercis/portal/ COS CDN offload",
     ]);
     assert_eq!(dep_cdn["revision"]["seq"], 3);
     assert_eq!(dep_cdn["revision"]["cdn_assets_count"], 2);
+    assert!(
+        cos_objects
+            .lock()
+            .unwrap()
+            .contains_key("cercis/portal/assets/app-9f8e7d6c.js")
+    );
 
-    // Verify `index.html` served on `rev3--portal.apps.test.local` rewrites both assets to `https://cdn.tiye.test/cercis/apps/portal/fe-...`!
+    // Verify `index.html` served on `rev3--portal.apps.test.local` loads directly from `https://cdn.tiye.test/cercis/portal/assets/...`!
     let rev3_html = http
         .get(format!("{server_url}/"))
         .header("x-cercis-host", "rev3--portal.apps.test.local")
@@ -791,50 +889,36 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
         .await
         .unwrap();
     assert!(
-        rev3_html.contains("https://cdn.tiye.test/cercis/apps/portal/fe-"),
-        "expected CDN URL in rewritten HTML, got: {rev3_html}"
+        rev3_html.contains("https://cdn.tiye.test/cercis/portal/assets/app-9f8e7d6c.js"),
+        "expected per-app CDN URL in served HTML, got: {rev3_html}"
     );
-    assert!(rev3_html.contains("/assets/app.js\" crossorigin>"));
-    assert!(rev3_html.contains("/assets/app.css\" crossorigin>"));
 
-    // Verify direct hit to `/assets/app.js` on `rev3--portal.apps.test.local` returns 307 redirect to CDN!
+    // Verify direct hit to `/assets/app-9f8e7d6c.js` on `rev3--portal.apps.test.local` also 307-redirects to CDN!
     let no_redir_http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
     let redir_resp = no_redir_http
-        .get(format!("{server_url}/assets/app.js"))
+        .get(format!("{server_url}/assets/app-9f8e7d6c.js"))
         .header("x-cercis-host", "rev3--portal.apps.test.local")
         .send()
         .await
         .unwrap();
     assert_eq!(redir_resp.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert!(
+    assert_eq!(
         redir_resp
             .headers()
             .get(header::LOCATION)
             .unwrap()
             .to_str()
-            .unwrap()
-            .starts_with("https://cdn.tiye.test/cercis/apps/portal/fe-")
+            .unwrap(),
+        "https://cdn.tiye.test/cercis/portal/assets/app-9f8e7d6c.js"
     );
 
-    // 6f. Pushing the exact same directory via `cercis cdn push` deduplicates (`cached_count == 2`, `uploaded_count == 0` for static files)!
-    let push_again = run_cli(&[
-        "cdn",
-        "push",
-        "portal",
-        fe_cdn.join("assets").to_str().unwrap(),
-    ]);
-    assert_eq!(push_again["ok"], true);
-    assert_eq!(push_again["uploaded_count"], 2);
-    let push_cached = run_cli(&[
-        "cdn",
-        "push",
-        "portal",
-        fe_cdn.join("assets").to_str().unwrap(),
-    ]);
+    // 6f. Pushing the exact same directory via `cercis cdn push` deduplicates (`cached_count == 2`, `uploaded_count == 0`)!
+    let push_cached = run_cli(&["cdn", "push", "portal", fe_cdn.to_str().unwrap()]);
+    assert_eq!(push_cached["ok"], true);
     assert_eq!(push_cached["uploaded_count"], 0);
     assert_eq!(push_cached["cached_count"], 2);
 

@@ -9,8 +9,7 @@ data:
   CERCIS_COS_REGION: "ap-shanghai"
   CERCIS_COS_PREFIX: "cercis/"
   CERCIS_COS_SUBACCOUNT: "100057088201(cercis)"
-  # 全局 CDN 域名（例如 https://cos-sh.tiye.me）；留空时回退至 COS 源站域名
-  CERCIS_COS_CDN_BASE_URL: ""
+  CERCIS_COS_CDN_BASE_URL: "https://cos-sh.tiye.me"
 ---
 apiVersion: apps/v1
 kind: StatefulSet
