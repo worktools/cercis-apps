@@ -199,6 +199,18 @@ cercis logs notes --request-id <req_id>
 # 内嵌离线开发/Agent 契约速查（含 UnionID 语法、鉴权与 CDN 规范）
 cercis docs --contract
 cercis docs --unid
+
+# 一键部署并自动验证、浏览器直达、Shell 自动补全
+cercis deploy --dir . --verify
+cercis open notes
+cercis open notes --revision 7
+cercis completions zsh > ~/.zfunc/_cercis
+
+# 模板版本追踪与安全升级（三方哈希比对，绝不覆盖用户改过的业务文件）
+cercis template list
+cercis template status --dir .
+cercis template upgrade --dir .          # dry-run 预览
+cercis template upgrade --dir . --apply  # 仅升级未改动的脚手架与缺失文件
 ```
 
 ## 8. 前端静态资源 COS / CDN（`/cercis/<slug>/`）授权直传与路径预检

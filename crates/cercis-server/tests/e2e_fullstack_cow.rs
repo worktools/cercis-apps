@@ -1821,6 +1821,147 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         "expected matched WASI runtime log by x-cercis-request-id: {trace_json}"
     );
 
+    // 12. Verify Account Center UI (`/_cercis/auth/ui`) & Browser HTML Error Pages!
+    let auth_ui_html = http
+        .get(format!("{cercis_url}/_cercis/auth/ui"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(auth_ui_html.contains("/_cercis/auth/change-password"));
+    assert!(auth_ui_html.contains("logout-btn"));
+    assert!(auth_ui_html.contains("gen-qr-btn"));
+
+    let html_404_resp = http
+        .get(format!("{cercis_url}/"))
+        .header("x-cercis-host", "ghost-app.apps.topix.test")
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_404_resp.status(), StatusCode::NOT_FOUND);
+    assert!(
+        html_404_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/html")
+    );
+    let html_404_body = html_404_resp.text().await.unwrap();
+    assert!(html_404_body.contains("cercis logs"));
+
+    // 13. Verify `cercis open --no-browser`, `cercis completions zsh`, and `cercis template list|status|upgrade`!
+    let open_json = run_real_cli(&["open", "notes", "--no-browser"]);
+    assert_eq!(open_json["ok"], true);
+    assert!(
+        open_json["url"]
+            .as_str()
+            .unwrap()
+            .contains("notes.apps.topix.test")
+    );
+
+    let comp_out = Command::new(&cli_bin)
+        .args(["completions", "zsh"])
+        .output()
+        .unwrap();
+    assert!(comp_out.status.success());
+    assert!(String::from_utf8_lossy(&comp_out.stdout).contains("#compdef cercis"));
+
+    let tpl_list = run_real_cli(&["template", "list"]);
+    assert_eq!(tpl_list["ok"], true);
+    assert_eq!(tpl_list["latest_version"], "0.2.0");
+
+    let tpl_dir = tmp.path().join("tpl_upgrade_demo");
+    let init_tpl = run_real_cli(&[
+        "init",
+        tpl_dir.to_str().unwrap(),
+        "--slug",
+        "tpldemo",
+        "--template",
+        "calcit-fullstack",
+    ]);
+    assert_eq!(init_tpl["ok"], true);
+    assert!(tpl_dir.join(".cercis-template.cirru").is_file());
+
+    // Simulate an older template version (0.1.0):
+    // - AGENTS.md matches recorded old base hash -> safe_to_update
+    // - index.html was customized by the user -> modified_by_user (MUST be preserved!)
+    // - main.mjs was deleted -> missing_new_file (MUST be restored!)
+    let old_agents = "# old agents guide\n";
+    std::fs::write(tpl_dir.join("AGENTS.md"), old_agents).unwrap();
+    let old_agents_hash = cercis_core::sha256_hex(old_agents.as_bytes());
+    let custom_html = "<!doctype html><html><body>CUSTOM USER HTML</body></html>";
+    std::fs::write(tpl_dir.join("index.html"), custom_html).unwrap();
+    std::fs::remove_file(tpl_dir.join("main.mjs")).unwrap();
+    let meta_path = tpl_dir.join(".cercis-template.cirru");
+    let meta_raw = std::fs::read_to_string(&meta_path).unwrap();
+    let updated_meta = meta_raw
+        .replace(":version |0.2.0", ":version |0.1.0")
+        .replace(
+            &cercis_core::sha256_hex(
+                b"# tpldemo \xe2\x80\x94 Cercis Apps Agent Guide\n\n\
+                  - Run `cercis docs --contract` before modifying manifests, migrations, CDN paths, or auth flows.\n\
+                  - Build, deploy & verify on an isolated CoW preview in one step: `cercis deploy --dir . --verify`\n\
+                  - Check template & hygiene drift: `cercis template status --dir .` (apply safe boilerplate updates with `cercis template upgrade --dir . --apply`)\n\
+                  - Verify HTML CDN URLs before push: `cercis cdn check tpldemo --dir .`\n\
+                  - Live troubleshooting: `cercis doctor tpldemo` and `cercis trace tpldemo /api/health`\n",
+            ),
+            &old_agents_hash,
+        );
+    std::fs::write(&meta_path, updated_meta).unwrap();
+
+    let tpl_status = run_real_cli(&["template", "status", "--dir", tpl_dir.to_str().unwrap()]);
+    assert_eq!(tpl_status["ok"], true);
+    assert_eq!(tpl_status["safe_updates"], 1, "tpl_status: {tpl_status}");
+    assert_eq!(tpl_status["missing_files"], 1, "tpl_status: {tpl_status}");
+    assert_eq!(tpl_status["modified_files"], 1, "tpl_status: {tpl_status}");
+
+    let tpl_upgrade = run_real_cli(&[
+        "template",
+        "upgrade",
+        "--dir",
+        tpl_dir.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert_eq!(tpl_upgrade["ok"], true);
+    assert_eq!(tpl_upgrade["applied"], true);
+    assert!(
+        tpl_upgrade["updated"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "AGENTS.md")
+    );
+    assert!(
+        tpl_upgrade["created"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "main.mjs")
+    );
+    assert!(
+        tpl_upgrade["preserved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "index.html")
+    );
+    assert_eq!(
+        std::fs::read_to_string(tpl_dir.join("index.html")).unwrap(),
+        custom_html,
+        "user-modified file must NEVER be overwritten by template upgrade"
+    );
+    assert!(tpl_dir.join("main.mjs").is_file());
+    assert!(
+        std::fs::read_to_string(tpl_dir.join("AGENTS.md"))
+            .unwrap()
+            .contains("cercis docs --contract")
+    );
+
     let _ = unionid_child.kill();
     let _ = unionid_child.wait();
 }

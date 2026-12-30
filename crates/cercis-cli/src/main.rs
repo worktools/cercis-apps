@@ -17,7 +17,8 @@ use cercis_core::{
     inspect_html_cdn_paths, interpolate_json_value, interpolate_vars, json_partial_match,
     resolve_json_path, sha256_hex,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
@@ -196,6 +197,9 @@ enum Commands {
         /// Immediately promote this revision to production after deploying.
         #[arg(long)]
         promote: bool,
+        /// Automatically verify health & `tests/*.cirru` scenarios on the newly created CoW preview.
+        #[arg(long)]
+        verify: bool,
         /// Create the app automatically if it does not exist yet.
         #[arg(long)]
         create_if_missing: bool,
@@ -345,6 +349,30 @@ enum Commands {
     Approvals {
         #[command(subcommand)]
         command: ApprovalCommand,
+    },
+    /// Open the production app, a specific preview revision, or the Cercis console in your browser.
+    Open {
+        /// Optional app slug (auto-detected from cercis.cirru / cercis.toml; opens console if omitted).
+        slug: Option<String>,
+        /// Open a specific preview revision (`rev<seq>--<slug>`).
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Project directory used to infer slug when omitted.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Print the resolved URL without launching the system browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Generate shell completion scripts (`zsh`, `bash`, `fish`, etc.).
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Inspect and safely upgrade project starter templates (3-way hash check; never overwrites user edits).
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
     },
 }
 
@@ -610,6 +638,25 @@ enum ApprovalCommand {
         id: u64,
         #[arg(long, default_value = "")]
         comment: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TemplateCommand {
+    /// List available starter templates and the latest embedded template version.
+    List,
+    /// Inspect a project directory against the latest template version (3-way status + hygiene checks).
+    Status {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Safely upgrade unchanged or missing template boilerplate files (dry-run by default; never overwrites user edits).
+    Upgrade {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Write safe updates and update `.cercis-template.cirru` to the latest template version.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -1064,11 +1111,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             fs::write(&manifest_path, content)
                 .map_err(|e| format!("write '{}': {e}", manifest_path.display()))?;
             let extra_files = scaffold_init_template(dir, &inferred_slug, *template)?;
-            let tpl_name = match template {
-                InitTemplateArg::Minimal => "minimal",
-                InitTemplateArg::StaticSpa => "static-spa",
-                InitTemplateArg::CalcitFullstack => "calcit-fullstack",
-            };
+            let tpl_name = template.as_str();
             print_output(
                 format,
                 &serde_json::json!({
@@ -1076,10 +1119,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "manifest": manifest_path,
                     "slug": inferred_slug,
                     "template": tpl_name,
+                    "template_version": TEMPLATE_VERSION,
                     "files_created": extra_files,
                 }),
                 &format!(
-                    "initialized {} (template: {tpl_name}, {} starter files)",
+                    "initialized {} (template: {tpl_name} v{TEMPLATE_VERSION}, {} starter files)",
                     manifest_path.display(),
                     extra_files.len() + 1
                 ),
@@ -1270,6 +1314,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             migration_file,
             summary,
             promote,
+            verify,
             create_if_missing,
             skip_build,
             skip_test,
@@ -1456,7 +1501,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 None
             };
 
-            let res = auth
+            let mut res = auth
                 .api_json(
                     reqwest::Method::POST,
                     &format!("/api/v1/apps/{app_slug}/revisions"),
@@ -1481,16 +1526,45 @@ async fn run(cli: Cli) -> Result<(), String> {
             let preview_url = res
                 .pointer("/revision/preview_url")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("-");
+                .unwrap_or("-")
+                .to_owned();
             let clone_mode = res
                 .pointer("/revision/clone_mode")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("-");
+                .unwrap_or("-")
+                .to_owned();
             let promoted = res["promoted"].as_bool().unwrap_or(false);
+
+            let mut verify_line = String::new();
+            if *verify && rev_seq > 0 {
+                let (v_report, v_summary) = run_verify_flow(
+                    &auth,
+                    &app_slug,
+                    dir,
+                    Some(rev_seq),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    format == OutputFormat::Json,
+                )
+                .await?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("verification".into(), v_report);
+                }
+                verify_line = format!("\n  verify:     {v_summary}");
+            }
+
             let human_msg = if promoted {
-                let active_url = res["active_url"].as_str().unwrap_or(preview_url);
+                let active_url = res["active_url"].as_str().unwrap_or(&preview_url);
                 format!(
-                    "deployed & promoted {app_slug} r{rev_seq}\n  production: {active_url}\n  preview:    {preview_url} (db clone: {clone_mode})"
+                    "deployed & promoted {app_slug} r{rev_seq}\n  production: {active_url}\n  preview:    {preview_url} (db clone: {clone_mode}){verify_line}"
+                )
+            } else if *verify {
+                format!(
+                    "deployed & verified snapshot {app_slug} r{rev_seq}\n  preview:    {preview_url} (db clone: {clone_mode}){verify_line}\n  next:       cercis promote {app_slug} {rev_seq}"
                 )
             } else {
                 format!(
@@ -1669,204 +1743,21 @@ async fn run(cli: Cli) -> Result<(), String> {
             allow_prod_mutations,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-            let manifest = CercisManifest::load_from_dir(dir)
-                .map_err(|e| e.to_string())?
-                .map(|(_, m)| m);
-
-            let effective_path = path
-                .clone()
-                .or_else(|| manifest.as_ref().and_then(|m| m.test.health_path.clone()))
-                .unwrap_or_else(|| "/".to_owned());
-            let effective_expect_status = expect_status
-                .or_else(|| manifest.as_ref().and_then(|m| m.test.expect_status))
-                .unwrap_or(200);
-            let effective_smoke_cmd = smoke_cmd
-                .clone()
-                .or_else(|| manifest.as_ref().and_then(|m| m.test.smoke_cmd.clone()));
-
-            let health = auth
-                .api_json(reqwest::Method::GET, "/api/v1/health", None)
-                .await?;
-            let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
-            let virtual_host = match revision {
-                Some(seq) => format!("rev{seq}--{slug}.{base_domain}"),
-                None => format!("{slug}.{base_domain}"),
-            };
-
-            let clean_path = if effective_path.starts_with('/') {
-                effective_path
-            } else {
-                format!("/{effective_path}")
-            };
-            // If `server_url` is a loopback IP/localhost dev address without DNS wildcard resolution,
-            // connect directly to `server_url` with `x-cercis-host: <virtual_host>`; otherwise probe the real URL!
-            let is_local_dev =
-                auth.server_url.contains("127.0.0.1") || auth.server_url.contains("localhost");
-            let target_base_url = if is_local_dev {
-                auth.server_url.clone()
-            } else {
-                let scheme = if auth.server_url.starts_with("https://") {
-                    "https"
-                } else {
-                    "http"
-                };
-                format!("{scheme}://{virtual_host}")
-            };
-            let probe_url = format!("{target_base_url}{clean_path}");
-
-            let started = Instant::now();
-            let mut req = auth.http.get(&probe_url);
-            if is_local_dev {
-                req = req.header("x-cercis-host", &virtual_host);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("verification HTTP request failed: {e}"))?;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let actual_status = resp.status().as_u16();
-            let served_rev = resp
-                .headers()
-                .get("x-cercis-revision")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("-")
-                .to_owned();
-            let body_preview: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
-
-            let logs_path = match revision {
-                Some(seq) => format!("/api/v1/apps/{slug}/logs?revision={seq}&limit=5"),
-                None => format!("/api/v1/apps/{slug}/logs?limit=5"),
-            };
-            let recent_logs = auth
-                .api_json(reqwest::Method::GET, &logs_path, None)
-                .await
-                .ok()
-                .and_then(|v| v.get("logs").cloned())
-                .unwrap_or_else(|| serde_json::json!([]));
-
-            let passed = actual_status == effective_expect_status;
-            if !passed {
-                return Err(format!(
-                    "verification failed for {virtual_host}{clean_path}: expected HTTP {effective_expect_status}, got {actual_status} ({body_preview})"
-                ));
-            }
-
-            let mut scenario_reports = Vec::new();
-            let resolved_scenarios_dir = if *skip_scenarios {
-                None
-            } else {
-                scenarios_dir
-                    .clone()
-                    .or_else(|| {
-                        manifest
-                            .as_ref()
-                            .and_then(|m| m.test.scenarios_dir.as_ref())
-                            .map(|p| dir.join(p))
-                    })
-                    .filter(|p| p.is_dir())
-            };
-            if let Some(s_dir) = resolved_scenarios_dir {
-                let loaded = BehaviorScenario::load_dir(&s_dir).map_err(|e| e.to_string())?;
-                if revision.is_none()
-                    && !*allow_prod_mutations
-                    && loaded.iter().any(|(_, sc)| sc.has_mutating_steps())
-                {
-                    return Err(format!(
-                        "refusing to run mutating behavior scenarios from '{}' against live production; pass `--revision <seq>` to replay safely on a CoW preview branch (or `--allow-prod-mutations` to override)",
-                        s_dir.display()
-                    ));
-                }
-                for (file_path, scenario) in loaded {
-                    let rep = run_behavior_scenario(
-                        &auth.http,
-                        &target_base_url,
-                        is_local_dev.then_some(virtual_host.as_str()),
-                        &file_path,
-                        &scenario,
-                    )
-                    .await?;
-                    scenario_reports.push(rep);
-                }
-            }
-
-            let mut smoke_ran = false;
-            if let Some(cmd) = &effective_smoke_cmd {
-                let rev_str = revision
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| served_rev.trim_start_matches('r').to_owned());
-                let envs = [
-                    ("CERCIS_TARGET_URL", target_base_url.as_str()),
-                    ("CERCIS_VIRTUAL_HOST", virtual_host.as_str()),
-                    ("CERCIS_APP_SLUG", slug.as_str()),
-                    ("CERCIS_REVISION", rev_str.as_str()),
-                ];
-                run_local_shell_cmd(dir, "smoke", cmd, &envs, format == OutputFormat::Json)?;
-                smoke_ran = true;
-            }
-
-            let resolved_seq = revision.or_else(|| {
-                served_rev
-                    .strip_prefix('r')
-                    .and_then(|s| s.parse::<u64>().ok())
-            });
-            let mut verified_recorded = false;
-            if let Some(seq) = resolved_seq {
-                let scenario_tag = if scenario_reports.is_empty() {
-                    String::new()
-                } else {
-                    format!(" + {} scenarios PASS", scenario_reports.len())
-                };
-                let summary_text = format!(
-                    "HTTP {actual_status} on {clean_path} ({elapsed_ms}ms){scenario_tag}{}",
-                    if smoke_ran { " + smoke_cmd PASS" } else { "" }
-                );
-                let _ = auth
-                    .api_json(
-                        reqwest::Method::POST,
-                        &format!("/api/v1/apps/{slug}/revisions/{seq}/verify"),
-                        Some(serde_json::json!({
-                            "passed": true,
-                            "summary": summary_text,
-                        })),
-                    )
-                    .await?;
-                verified_recorded = true;
-            }
-
-            let report = serde_json::json!({
-                "ok": true,
-                "slug": slug,
-                "virtual_host": virtual_host,
-                "path": clean_path,
-                "expected_status": effective_expect_status,
-                "actual_status": actual_status,
-                "served_revision": served_rev,
-                "latency_ms": elapsed_ms,
-                "scenarios": scenario_reports,
-                "smoke_ran": smoke_ran,
-                "verified_recorded": verified_recorded,
-                "body_preview": body_preview,
-                "recent_logs": recent_logs,
-            });
-            let scenario_human = if scenario_reports.is_empty() {
-                String::new()
-            } else {
-                format!(", {} scenarios passed", scenario_reports.len())
-            };
-            print_output(
-                format,
-                &report,
-                &format!(
-                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms{scenario_human}{})",
-                    if verified_recorded { ", verified" } else { "" }
-                ),
-            );
+            let (report, summary) = run_verify_flow(
+                &auth,
+                slug,
+                dir,
+                *revision,
+                path.as_deref(),
+                *expect_status,
+                smoke_cmd.as_deref(),
+                scenarios_dir.as_deref(),
+                *skip_scenarios,
+                *allow_prod_mutations,
+                format == OutputFormat::Json,
+            )
+            .await?;
+            print_output(format, &report, &summary);
         }
 
         Commands::Logs {
@@ -2606,6 +2497,101 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+
+        Commands::Open {
+            slug,
+            revision,
+            dir,
+            no_browser,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, false)?;
+            let effective_slug = slug.clone().or_else(|| {
+                CercisManifest::load_from_dir(dir)
+                    .ok()
+                    .flatten()
+                    .map(|(_, m)| m.app.slug)
+            });
+            let (url, label) = if let Some(s) = &effective_slug {
+                let health = auth
+                    .api_json(reqwest::Method::GET, "/api/v1/health", None)
+                    .await?;
+                let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
+                let scheme = if auth.server_url.starts_with("https://") {
+                    "https"
+                } else {
+                    "http"
+                };
+                match revision {
+                    Some(seq) => (
+                        format!("{scheme}://rev{seq}--{s}.{base_domain}/"),
+                        format!("{s} preview r{seq}"),
+                    ),
+                    None => (
+                        format!("{scheme}://{s}.{base_domain}/"),
+                        format!("{s} prod"),
+                    ),
+                }
+            } else {
+                (auth.server_url.clone(), "Cercis console".into())
+            };
+            if !*no_browser && format != OutputFormat::Json {
+                try_open_browser(&url);
+            }
+            print_output(
+                format,
+                &serde_json::json!({
+                    "ok": true,
+                    "slug": effective_slug,
+                    "revision": revision,
+                    "url": url,
+                    "opened": !*no_browser && format != OutputFormat::Json,
+                }),
+                &format!("open ({label}): {url}"),
+            );
+        }
+
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(*shell, &mut cmd, "cercis", &mut std::io::stdout());
+        }
+
+        Commands::Template { command } => match command {
+            TemplateCommand::List => {
+                let list = serde_json::json!({
+                    "ok": true,
+                    "latest_version": TEMPLATE_VERSION,
+                    "templates": [
+                        {
+                            "name": "minimal",
+                            "version": TEMPLATE_VERSION,
+                            "description": "Manifest (`cercis.cirru`) + `AGENTS.md` in an existing project."
+                        },
+                        {
+                            "name": "static-spa",
+                            "version": TEMPLATE_VERSION,
+                            "description": "Self-contained static SPA with `/_cercis/auth/ui`, QR handoff & error telemetry."
+                        },
+                        {
+                            "name": "calcit-fullstack",
+                            "version": TEMPLATE_VERSION,
+                            "description": "Calcit Respo frontend + WASI 0.2 HTTP backend + UnionID migrations + `tests/*.cirru`."
+                        }
+                    ]
+                });
+                let human = format!(
+                    "Cercis Templates (latest v{TEMPLATE_VERSION}):\n  minimal           Manifest (`cercis.cirru`) + `AGENTS.md`\n  static-spa        Static SPA + `/_cercis/auth/ui` + QR handoff + error telemetry\n  calcit-fullstack  Calcit Respo + WASI 0.2 HTTP + UnionID CoW migrations + `tests/*.cirru`"
+                );
+                print_output(format, &list, &human);
+            }
+            TemplateCommand::Status { dir } => {
+                let (report, human) = inspect_template_status(dir)?;
+                print_output(format, &report, &human);
+            }
+            TemplateCommand::Upgrade { dir, apply } => {
+                let (report, human) = upgrade_template_dir(dir, *apply)?;
+                print_output(format, &report, &human);
+            }
+        },
     }
     Ok(())
 }
@@ -2683,25 +2669,30 @@ fn build_template_manifest(slug: &str, template: InitTemplateArg) -> CercisManif
     }
 }
 
-fn scaffold_init_template(
-    dir: &Path,
-    slug: &str,
-    template: InitTemplateArg,
-) -> Result<Vec<String>, String> {
-    let mut created = Vec::new();
-    let write_one = |rel: &str, content: &str, out: &mut Vec<String>| -> Result<(), String> {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create '{}': {e}", parent.display()))?;
+impl InitTemplateArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::StaticSpa => "static-spa",
+            Self::CalcitFullstack => "calcit-fullstack",
         }
-        if !p.exists() {
-            fs::write(&p, content).map_err(|e| format!("write '{}': {e}", p.display()))?;
-            out.push(rel.to_owned());
-        }
-        Ok(())
-    };
+    }
 
+    fn parse_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "minimal" => Some(Self::Minimal),
+            "static-spa" => Some(Self::StaticSpa),
+            "calcit-fullstack" => Some(Self::CalcitFullstack),
+            _ => None,
+        }
+    }
+}
+
+const TEMPLATE_VERSION: &str = "0.2.0";
+const TEMPLATE_META_FILE: &str = ".cercis-template.cirru";
+
+fn template_files_for(slug: &str, template: InitTemplateArg) -> Vec<(&'static str, String)> {
+    let mut files: Vec<(&'static str, String)> = Vec::new();
     match template {
         InitTemplateArg::Minimal => {}
         InitTemplateArg::StaticSpa => {
@@ -2735,68 +2726,463 @@ fn scaffold_init_template(
       if (!res.ok) {{ localStorage.removeItem("cercis_app_token"); location.replace("/_cercis/auth/ui?next=/"); return; }}
       document.getElementById("box").innerHTML =
         `<h2>欢迎，${{res.user.username}}</h2><p>已通过 <code>/_cercis/auth</code> 登录 <strong>{slug}</strong>。</p>` +
-        `<button onclick="location.href='/_cercis/auth/ui'">手机扫码登录 / 账号中心</button>`;
+        `<button onclick="location.href='/_cercis/auth/ui?next=/'">账号中心 / 手机扫码登录</button>`;
     }})();
   </script>
 </body>
 </html>"#
             );
-            write_one("dist/index.html", &html, &mut created)?;
-            write_one(
+            files.push(("dist/index.html", html));
+            files.push((
                 "tests/01-smoke.cirru",
-                "\n{}\n  :name \"|static SPA & hosted auth UI smoke\"\n  :steps $ []\n    {} (:name \"|index page loads\")\n      :method |GET\n      :path |/\n      :expect-status 200\n    {} (:name \"|hosted auth UI loads\")\n      :method |GET\n      :path |/_cercis/auth/ui\n      :expect-status 200\n",
-                &mut created,
-            )?;
+                "\n{}\n  :name \"|static SPA & hosted auth UI smoke\"\n  :steps $ []\n    {} (:name \"|index page loads\")\n      :method |GET\n      :path |/\n      :expect-status 200\n    {} (:name \"|hosted auth UI loads\")\n      :method |GET\n      :path |/_cercis/auth/ui\n      :expect-status 200\n".to_owned(),
+            ));
         }
         InitTemplateArg::CalcitFullstack => {
-            write_one(
+            files.push((
                 "deps.cirru",
-                include_str!("../../../examples/calcit-fullstack-notes/deps.cirru"),
-                &mut created,
-            )?;
-            write_one(
+                include_str!("../../../examples/calcit-fullstack-notes/deps.cirru").to_owned(),
+            ));
+            files.push((
                 "calcit.cirru",
-                include_str!("../../../examples/calcit-fullstack-notes/calcit.cirru"),
-                &mut created,
-            )?;
-            write_one(
+                include_str!("../../../examples/calcit-fullstack-notes/calcit.cirru").to_owned(),
+            ));
+            files.push((
                 "index.html",
-                include_str!("../../../examples/calcit-fullstack-notes/index.html"),
-                &mut created,
-            )?;
-            write_one(
+                include_str!("../../../examples/calcit-fullstack-notes/index.html").to_owned(),
+            ));
+            files.push((
                 "main.mjs",
-                include_str!("../../../examples/calcit-fullstack-notes/main.mjs"),
-                &mut created,
-            )?;
-            write_one(
+                include_str!("../../../examples/calcit-fullstack-notes/main.mjs").to_owned(),
+            ));
+            files.push((
                 "migrations/001_init.unid",
-                include_str!("../../../examples/calcit-fullstack-notes/migrations/001_init.unid"),
-                &mut created,
-            )?;
-            write_one(
+                include_str!("../../../examples/calcit-fullstack-notes/migrations/001_init.unid")
+                    .to_owned(),
+            ));
+            files.push((
                 "migrations/002_note_details.unid",
                 include_str!(
                     "../../../examples/calcit-fullstack-notes/migrations/002_note_details.unid"
-                ),
-                &mut created,
-            )?;
-            write_one(
+                )
+                .to_owned(),
+            ));
+            files.push((
                 "tests/01-notes-crud.cirru",
-                include_str!("../../../examples/calcit-fullstack-notes/tests/01-notes-crud.cirru"),
-                &mut created,
-            )?;
+                include_str!("../../../examples/calcit-fullstack-notes/tests/01-notes-crud.cirru")
+                    .to_owned(),
+            ));
         }
     }
     let agents_md = format!(
         "# {slug} — Cercis Apps Agent Guide\n\n\
          - Run `cercis docs --contract` before modifying manifests, migrations, CDN paths, or auth flows.\n\
-         - Build & deploy to an isolated CoW preview: `cercis deploy --dir .`\n\
+         - Build, deploy & verify on an isolated CoW preview in one step: `cercis deploy --dir . --verify`\n\
+         - Check template & hygiene drift: `cercis template status --dir .` (apply safe boilerplate updates with `cercis template upgrade --dir . --apply`)\n\
          - Verify HTML CDN URLs before push: `cercis cdn check {slug} --dir .`\n\
-         - Replay `tests/*.cirru` against isolated CoW preview: `cercis verify {slug} --revision <seq> --dir .`\n\
          - Live troubleshooting: `cercis doctor {slug}` and `cercis trace {slug} /api/health`\n"
     );
-    write_one("AGENTS.md", &agents_md, &mut created)?;
+    files.push(("AGENTS.md", agents_md));
+    files
+}
+
+#[derive(Debug, Clone)]
+struct TemplateMeta {
+    template: InitTemplateArg,
+    version: String,
+    slug: String,
+    files: BTreeMap<String, String>,
+}
+
+fn read_template_meta(dir: &Path) -> Result<Option<TemplateMeta>, String> {
+    let path = dir.join(TEMPLATE_META_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let edn = cirru_edn::parse(&raw).map_err(|e| format!("parse '{}': {e}", path.display()))?;
+    let map = edn
+        .view_map()
+        .map_err(|e| format!("'{}' must be a Cirru EDN map: {e}", path.display()))?;
+    let get_str = |k: &str| -> Option<String> {
+        map.get(&cirru_edn::Edn::tag(k)).and_then(|v| match v {
+            cirru_edn::Edn::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+    };
+    let tpl_str = get_str("template").ok_or("missing :template in .cercis-template.cirru")?;
+    let template = InitTemplateArg::parse_name(&tpl_str)
+        .ok_or_else(|| format!("unknown template '{tpl_str}' in .cercis-template.cirru"))?;
+    let version = get_str("version").unwrap_or_else(|| "0.1.0".into());
+    let slug = get_str("slug").unwrap_or_else(|| "my-app".into());
+    let mut files = BTreeMap::new();
+    if let Some(files_val) = map.get(&cirru_edn::Edn::tag("files"))
+        && let Ok(fmap) = files_val.view_map()
+    {
+        for (k, v) in fmap.0 {
+            if let (cirru_edn::Edn::Str(rel), cirru_edn::Edn::Str(hash)) = (k, v) {
+                files.insert(rel.to_string(), hash.to_string());
+            }
+        }
+    }
+    Ok(Some(TemplateMeta {
+        template,
+        version,
+        slug,
+        files,
+    }))
+}
+
+fn write_template_meta(dir: &Path, meta: &TemplateMeta) -> Result<(), String> {
+    let mut files_map = cirru_edn::EdnMapView::default();
+    for (rel, hash) in &meta.files {
+        files_map.insert(
+            cirru_edn::Edn::str(rel.as_str()),
+            cirru_edn::Edn::str(hash.as_str()),
+        );
+    }
+    let mut root = cirru_edn::EdnMapView::default();
+    root.insert_key("template", cirru_edn::Edn::str(meta.template.as_str()));
+    root.insert_key("version", cirru_edn::Edn::str(meta.version.as_str()));
+    root.insert_key("slug", cirru_edn::Edn::str(meta.slug.as_str()));
+    root.insert_key("files", cirru_edn::Edn::Map(files_map));
+    let formatted = cirru_edn::format(&cirru_edn::Edn::Map(root), true)
+        .map_err(|e| format!("format .cercis-template.cirru: {e}"))?;
+    let path = dir.join(TEMPLATE_META_FILE);
+    fs::write(&path, formatted).map_err(|e| format!("write '{}': {e}", path.display()))
+}
+
+fn infer_template_for_dir(dir: &Path) -> (InitTemplateArg, String) {
+    let slug = CercisManifest::load_from_dir(dir)
+        .ok()
+        .flatten()
+        .map(|(_, m)| m.app.slug)
+        .or_else(|| {
+            dir.canonicalize()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| "my-app".into());
+    let tpl = if dir.join("calcit.cirru").is_file() {
+        InitTemplateArg::CalcitFullstack
+    } else if dir.join("dist/index.html").is_file() {
+        InitTemplateArg::StaticSpa
+    } else {
+        InitTemplateArg::Minimal
+    };
+    (tpl, slug)
+}
+
+fn run_template_hygiene_checks(
+    dir: &Path,
+    template: InitTemplateArg,
+    tracked: bool,
+) -> Vec<serde_json::Value> {
+    let mut checks = Vec::new();
+    let mut push = |name: &str, ok: bool, detail: &str| {
+        checks.push(serde_json::json!({
+            "check": name,
+            "ok": ok,
+            "detail": detail,
+        }));
+    };
+
+    push(
+        "template_metadata",
+        tracked,
+        if tracked {
+            ".cercis-template.cirru present"
+        } else {
+            "missing .cercis-template.cirru (run `cercis template upgrade --apply` to start tracking)"
+        },
+    );
+
+    if let Ok(Some((_, manifest))) = CercisManifest::load_from_dir(dir)
+        && let Some(cmd) = &manifest.build.frontend_cmd
+        && cmd.contains("vite build")
+    {
+        let has_base = cmd.contains("VITE_BASE_URL");
+        push(
+            "cdn_vite_base",
+            has_base,
+            if has_base {
+                ":frontend-cmd passes VITE_BASE_URL to vite build"
+            } else {
+                ":frontend-cmd runs vite build without --base=${VITE_BASE_URL:-/}"
+            },
+        );
+    }
+
+    let html_path = match template {
+        InitTemplateArg::StaticSpa => Some(dir.join("dist/index.html")),
+        InitTemplateArg::CalcitFullstack => Some(dir.join("index.html")),
+        InitTemplateArg::Minimal => None,
+    };
+    if let Some(hp) = html_path
+        && hp.is_file()
+        && let Ok(content) = fs::read_to_string(&hp)
+    {
+        let has_tel = content.contains("/_cercis/telemetry/error");
+        push(
+            "error_telemetry",
+            has_tel,
+            if has_tel {
+                "frontend HTML wires window.onerror -> /_cercis/telemetry/error"
+            } else {
+                "frontend HTML does not report uncaught errors to /_cercis/telemetry/error"
+            },
+        );
+    }
+
+    let agents_path = dir.join("AGENTS.md");
+    let has_agents = agents_path.is_file()
+        && fs::read_to_string(&agents_path)
+            .map(|s| s.contains("cercis docs --contract"))
+            .unwrap_or(false);
+    push(
+        "agents_md",
+        has_agents,
+        if has_agents {
+            "AGENTS.md references `cercis docs --contract`"
+        } else {
+            "AGENTS.md missing or outdated (run `cercis template upgrade --apply`)"
+        },
+    );
+
+    checks
+}
+
+fn inspect_template_status(dir: &Path) -> Result<(serde_json::Value, String), String> {
+    let existing_meta = read_template_meta(dir)?;
+    let (template, slug, current_version, base_hashes, tracked) = match existing_meta {
+        Some(m) => (m.template, m.slug, m.version, m.files, true),
+        None => {
+            let (tpl, s) = infer_template_for_dir(dir);
+            (tpl, s, "untracked".to_owned(), BTreeMap::new(), false)
+        }
+    };
+
+    let latest_files = template_files_for(&slug, template);
+    let mut file_entries = Vec::new();
+    let mut safe_updates = 0usize;
+    let mut missing_files = 0usize;
+    let mut modified_files = 0usize;
+
+    let mut lines = vec![format!(
+        "Cercis Template Status: {} (current: {}, latest: v{}, slug: {})",
+        template.as_str(),
+        current_version,
+        TEMPLATE_VERSION,
+        slug
+    )];
+
+    for (rel, latest_content) in &latest_files {
+        let latest_hash = sha256_hex(latest_content.as_bytes());
+        let disk_path = dir.join(rel);
+        let status = if !disk_path.is_file() {
+            missing_files += 1;
+            "missing_new_file"
+        } else {
+            let disk_bytes =
+                fs::read(&disk_path).map_err(|e| format!("read '{}': {e}", disk_path.display()))?;
+            let disk_hash = sha256_hex(&disk_bytes);
+            if disk_hash == latest_hash {
+                "up_to_date"
+            } else if base_hashes.get(*rel).is_some_and(|bh| bh == &disk_hash) {
+                safe_updates += 1;
+                "safe_to_update"
+            } else {
+                modified_files += 1;
+                "modified_by_user"
+            }
+        };
+        let icon = match status {
+            "up_to_date" => "✓",
+            "safe_to_update" => "↑",
+            "missing_new_file" => "+",
+            _ => "M",
+        };
+        lines.push(format!("  {icon} {rel:<34} {status}"));
+        file_entries.push(serde_json::json!({
+            "path": rel,
+            "status": status,
+            "latest_sha256": latest_hash,
+        }));
+    }
+
+    let hygiene = run_template_hygiene_checks(dir, template, tracked);
+    lines.push("Hygiene checks:".into());
+    for h in &hygiene {
+        let ok = h["ok"].as_bool().unwrap_or(false);
+        let name = h["check"].as_str().unwrap_or("-");
+        let detail = h["detail"].as_str().unwrap_or("-");
+        lines.push(format!(
+            "  {} {:<18} {}",
+            if ok { "✓" } else { "!" },
+            name,
+            detail
+        ));
+    }
+    if safe_updates > 0 || missing_files > 0 || !tracked {
+        lines.push(format!(
+            "Next: run `cercis template upgrade --dir {} --apply` ({safe_updates} safe update(s), {missing_files} new file(s), {modified_files} user-modified file(s) preserved).",
+            dir.display()
+        ));
+    }
+
+    let report = serde_json::json!({
+        "ok": true,
+        "template": template.as_str(),
+        "slug": slug,
+        "current_version": current_version,
+        "latest_version": TEMPLATE_VERSION,
+        "tracked": tracked,
+        "safe_updates": safe_updates,
+        "missing_files": missing_files,
+        "modified_files": modified_files,
+        "files": file_entries,
+        "hygiene": hygiene,
+    });
+    Ok((report, lines.join("\n")))
+}
+
+fn upgrade_template_dir(dir: &Path, apply: bool) -> Result<(serde_json::Value, String), String> {
+    let existing_meta = read_template_meta(dir)?;
+    let (template, slug, current_version, base_hashes) = match existing_meta {
+        Some(m) => (m.template, m.slug, m.version, m.files),
+        None => {
+            let (tpl, s) = infer_template_for_dir(dir);
+            (tpl, s, "untracked".to_owned(), BTreeMap::new())
+        }
+    };
+
+    let latest_files = template_files_for(&slug, template);
+    let mut updated = Vec::new();
+    let mut created = Vec::new();
+    let mut preserved = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut new_hashes = BTreeMap::new();
+
+    for (rel, latest_content) in &latest_files {
+        let latest_hash = sha256_hex(latest_content.as_bytes());
+        let disk_path = dir.join(rel);
+        if !disk_path.is_file() {
+            if apply {
+                if let Some(parent) = disk_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create '{}': {e}", parent.display()))?;
+                }
+                fs::write(&disk_path, latest_content)
+                    .map_err(|e| format!("write '{}': {e}", disk_path.display()))?;
+            }
+            created.push((*rel).to_owned());
+            new_hashes.insert((*rel).to_owned(), latest_hash);
+        } else {
+            let disk_bytes =
+                fs::read(&disk_path).map_err(|e| format!("read '{}': {e}", disk_path.display()))?;
+            let disk_hash = sha256_hex(&disk_bytes);
+            if disk_hash == latest_hash {
+                unchanged.push((*rel).to_owned());
+                new_hashes.insert((*rel).to_owned(), latest_hash);
+            } else if base_hashes.get(*rel).is_some_and(|bh| bh == &disk_hash) {
+                if apply {
+                    fs::write(&disk_path, latest_content)
+                        .map_err(|e| format!("write '{}': {e}", disk_path.display()))?;
+                }
+                updated.push((*rel).to_owned());
+                new_hashes.insert((*rel).to_owned(), latest_hash);
+            } else {
+                preserved.push((*rel).to_owned());
+                if let Some(old_bh) = base_hashes.get(*rel) {
+                    new_hashes.insert((*rel).to_owned(), old_bh.clone());
+                }
+            }
+        }
+    }
+
+    if apply {
+        write_template_meta(
+            dir,
+            &TemplateMeta {
+                template,
+                version: TEMPLATE_VERSION.to_owned(),
+                slug: slug.clone(),
+                files: new_hashes,
+            },
+        )?;
+    }
+
+    let mode = if apply { "APPLIED" } else { "DRY-RUN" };
+    let mut lines = vec![format!(
+        "Cercis Template Upgrade [{mode}]: {} ({current_version} -> v{TEMPLATE_VERSION})",
+        template.as_str()
+    )];
+    for f in &updated {
+        lines.push(format!("  ↑ update    {f}"));
+    }
+    for f in &created {
+        lines.push(format!("  + create    {f}"));
+    }
+    for f in &preserved {
+        lines.push(format!(
+            "  M preserve  {f} (modified by user; never overwritten)"
+        ));
+    }
+    if updated.is_empty() && created.is_empty() {
+        lines.push("  ✓ no boilerplate files need updating".into());
+    }
+    if !apply && (!updated.is_empty() || !created.is_empty() || current_version != TEMPLATE_VERSION)
+    {
+        lines.push(format!(
+            "Run `cercis template upgrade --dir {} --apply` to write changes.",
+            dir.display()
+        ));
+    }
+
+    let report = serde_json::json!({
+        "ok": true,
+        "applied": apply,
+        "template": template.as_str(),
+        "slug": slug,
+        "from_version": current_version,
+        "to_version": TEMPLATE_VERSION,
+        "updated": updated,
+        "created": created,
+        "preserved": preserved,
+        "unchanged": unchanged,
+    });
+    Ok((report, lines.join("\n")))
+}
+
+fn scaffold_init_template(
+    dir: &Path,
+    slug: &str,
+    template: InitTemplateArg,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    let mut hashes = BTreeMap::new();
+    for (rel, content) in template_files_for(slug, template) {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create '{}': {e}", parent.display()))?;
+        }
+        if !p.exists() {
+            fs::write(&p, &content).map_err(|e| format!("write '{}': {e}", p.display()))?;
+            created.push(rel.to_owned());
+            hashes.insert(rel.to_owned(), sha256_hex(content.as_bytes()));
+        }
+    }
+    write_template_meta(
+        dir,
+        &TemplateMeta {
+            template,
+            version: TEMPLATE_VERSION.to_owned(),
+            slug: slug.to_owned(),
+            files: hashes,
+        },
+    )?;
+    created.push(TEMPLATE_META_FILE.to_owned());
     Ok(created)
 }
 
@@ -2834,6 +3220,215 @@ fn try_open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_verify_flow(
+    auth: &ResolvedAuth,
+    slug: &str,
+    dir: &Path,
+    revision: Option<u64>,
+    path: Option<&str>,
+    expect_status: Option<u16>,
+    smoke_cmd: Option<&str>,
+    scenarios_dir: Option<&Path>,
+    skip_scenarios: bool,
+    allow_prod_mutations: bool,
+    quiet_stdout: bool,
+) -> Result<(serde_json::Value, String), String> {
+    let manifest = CercisManifest::load_from_dir(dir)
+        .map_err(|e| e.to_string())?
+        .map(|(_, m)| m);
+
+    let effective_path = path
+        .map(str::to_owned)
+        .or_else(|| manifest.as_ref().and_then(|m| m.test.health_path.clone()))
+        .unwrap_or_else(|| "/".to_owned());
+    let effective_expect_status = expect_status
+        .or_else(|| manifest.as_ref().and_then(|m| m.test.expect_status))
+        .unwrap_or(200);
+    let effective_smoke_cmd = smoke_cmd
+        .map(str::to_owned)
+        .or_else(|| manifest.as_ref().and_then(|m| m.test.smoke_cmd.clone()));
+
+    let health = auth
+        .api_json(reqwest::Method::GET, "/api/v1/health", None)
+        .await?;
+    let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
+    let virtual_host = match revision {
+        Some(seq) => format!("rev{seq}--{slug}.{base_domain}"),
+        None => format!("{slug}.{base_domain}"),
+    };
+
+    let clean_path = if effective_path.starts_with('/') {
+        effective_path
+    } else {
+        format!("/{effective_path}")
+    };
+    let is_local_dev =
+        auth.server_url.contains("127.0.0.1") || auth.server_url.contains("localhost");
+    let target_base_url = if is_local_dev {
+        auth.server_url.clone()
+    } else {
+        let scheme = if auth.server_url.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{virtual_host}")
+    };
+    let probe_url = format!("{target_base_url}{clean_path}");
+
+    let started = Instant::now();
+    let mut req = auth.http.get(&probe_url);
+    if is_local_dev {
+        req = req.header("x-cercis-host", &virtual_host);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("verification HTTP request failed: {e}"))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let actual_status = resp.status().as_u16();
+    let served_rev = resp
+        .headers()
+        .get("x-cercis-revision")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_owned();
+    let body_preview: String = resp
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect();
+
+    let logs_path = match revision {
+        Some(seq) => format!("/api/v1/apps/{slug}/logs?revision={seq}&limit=5"),
+        None => format!("/api/v1/apps/{slug}/logs?limit=5"),
+    };
+    let recent_logs = auth
+        .api_json(reqwest::Method::GET, &logs_path, None)
+        .await
+        .ok()
+        .and_then(|v| v.get("logs").cloned())
+        .unwrap_or_else(|| serde_json::json!([]));
+
+    let passed = actual_status == effective_expect_status;
+    if !passed {
+        return Err(format!(
+            "verification failed for {virtual_host}{clean_path}: expected HTTP {effective_expect_status}, got {actual_status} ({body_preview})"
+        ));
+    }
+
+    let mut scenario_reports = Vec::new();
+    let resolved_scenarios_dir = if skip_scenarios {
+        None
+    } else {
+        scenarios_dir
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.test.scenarios_dir.as_ref())
+                    .map(|p| dir.join(p))
+            })
+            .filter(|p| p.is_dir())
+    };
+    if let Some(s_dir) = resolved_scenarios_dir {
+        let loaded = BehaviorScenario::load_dir(&s_dir).map_err(|e| e.to_string())?;
+        if revision.is_none()
+            && !allow_prod_mutations
+            && loaded.iter().any(|(_, sc)| sc.has_mutating_steps())
+        {
+            return Err(format!(
+                "refusing to run mutating behavior scenarios from '{}' against live production; pass `--revision <seq>` to replay safely on a CoW preview branch (or `--allow-prod-mutations` to override)",
+                s_dir.display()
+            ));
+        }
+        for (file_path, scenario) in loaded {
+            let rep = run_behavior_scenario(
+                &auth.http,
+                &target_base_url,
+                is_local_dev.then_some(virtual_host.as_str()),
+                &file_path,
+                &scenario,
+            )
+            .await?;
+            scenario_reports.push(rep);
+        }
+    }
+
+    let mut smoke_ran = false;
+    if let Some(cmd) = &effective_smoke_cmd {
+        let rev_str = revision
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| served_rev.trim_start_matches('r').to_owned());
+        let envs = [
+            ("CERCIS_TARGET_URL", target_base_url.as_str()),
+            ("CERCIS_VIRTUAL_HOST", virtual_host.as_str()),
+            ("CERCIS_APP_SLUG", slug),
+            ("CERCIS_REVISION", rev_str.as_str()),
+        ];
+        run_local_shell_cmd(dir, "smoke", cmd, &envs, quiet_stdout)?;
+        smoke_ran = true;
+    }
+
+    let resolved_seq = revision.or_else(|| {
+        served_rev
+            .strip_prefix('r')
+            .and_then(|s| s.parse::<u64>().ok())
+    });
+    let mut verified_recorded = false;
+    if let Some(seq) = resolved_seq {
+        let scenario_tag = if scenario_reports.is_empty() {
+            String::new()
+        } else {
+            format!(" + {} scenarios PASS", scenario_reports.len())
+        };
+        let summary_text = format!(
+            "HTTP {actual_status} on {clean_path} ({elapsed_ms}ms){scenario_tag}{}",
+            if smoke_ran { " + smoke_cmd PASS" } else { "" }
+        );
+        let _ = auth
+            .api_json(
+                reqwest::Method::POST,
+                &format!("/api/v1/apps/{slug}/revisions/{seq}/verify"),
+                Some(serde_json::json!({
+                    "passed": true,
+                    "summary": summary_text,
+                })),
+            )
+            .await?;
+        verified_recorded = true;
+    }
+
+    let report = serde_json::json!({
+        "ok": true,
+        "slug": slug,
+        "virtual_host": virtual_host,
+        "path": clean_path,
+        "expected_status": effective_expect_status,
+        "actual_status": actual_status,
+        "served_revision": served_rev,
+        "latency_ms": elapsed_ms,
+        "scenarios": scenario_reports,
+        "smoke_ran": smoke_ran,
+        "verified_recorded": verified_recorded,
+        "body_preview": body_preview,
+        "recent_logs": recent_logs,
+    });
+    let scenario_human = if scenario_reports.is_empty() {
+        String::new()
+    } else {
+        format!(", {} scenarios passed", scenario_reports.len())
+    };
+    let summary = format!(
+        "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms{scenario_human}{})",
+        if verified_recorded { ", verified" } else { "" }
+    );
+    Ok((report, summary))
 }
 
 async fn run_behavior_scenario(
@@ -3485,9 +4080,9 @@ fn render_embedded_docs(contract: bool, unid: bool, auth: bool, cdn: bool) -> St
             "# Cercis Apps Compact Agent Contract (`cercis docs --contract`)\n\
              \n\
              ## Lifecycle\n\
-             1. `cercis deploy --dir .` -> builds frontend (`VITE_BASE_URL` auto-injected), checks `dist/*.html` CDN URLs, pushes assets to `/cercis/<slug>/`, deploys WASI + incremental `migrations/*.unid` onto an isolated CoW preview (`rev<seq>--<slug>`).\n\
-             2. `cercis verify <slug> --revision <seq> --dir .` -> replays `tests/*.cirru` against isolated CoW DB.\n\
-             3. `cercis promote <slug> <seq>` -> atomic CoW pre-backup + incremental prod migration + switch traffic.\n\
+             1. `cercis deploy --dir . --verify` -> builds frontend (`VITE_BASE_URL` auto-injected), checks `dist/*.html` CDN URLs, pushes assets to `/cercis/<slug>/`, deploys WASI + incremental `migrations/*.unid` onto an isolated CoW preview (`rev<seq>--<slug>`), and replays `tests/*.cirru` automatically.\n\
+             2. `cercis promote <slug> <seq>` -> atomic CoW pre-backup + incremental prod migration + switch traffic.\n\
+             3. `cercis open [slug] [--revision <seq>]` | `cercis completions zsh` | `cercis template status|upgrade --dir .`.\n\
              4. `cercis rollback <slug>` (code) | `cercis db snapshots/restore <slug>` (data) | `cercis rev prune <slug> --keep 3`.\n\
              \n\
              ## Troubleshooting\n\

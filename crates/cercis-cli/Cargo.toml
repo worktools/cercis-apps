@@ -11,7 +11,9 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 cercis-core = { path = "../cercis-core" }
+cirru_edn.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 flate2.workspace = true
 reqwest.workspace = true
 serde.workspace = true

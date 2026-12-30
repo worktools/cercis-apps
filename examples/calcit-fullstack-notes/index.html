@@ -15,6 +15,30 @@
 </head>
 <body>
   <div id="app"></div>
+  <script>
+    (function () {
+      function report(msg, stack) {
+        try {
+          fetch("/_cercis/telemetry/error", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              message: String(msg || "unknown frontend error").slice(0, 600),
+              stack: stack ? String(stack).slice(0, 1200) : "",
+              path: location.pathname
+            })
+          }).catch(function () {});
+        } catch (_) {}
+      }
+      window.addEventListener("error", function (e) {
+        report(e.message || String(e), e.error && e.error.stack);
+      });
+      window.addEventListener("unhandledrejection", function (e) {
+        var r = e.reason;
+        report(r && r.message ? r.message : String(r), r && r.stack);
+      });
+    })();
+  </script>
   <script type="module" src="./main.mjs"></script>
 </body>
 </html>

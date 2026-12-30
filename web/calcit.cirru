@@ -209,8 +209,14 @@
             fn-type $ Fn ConsoleStore $ -> Element
             let
                 sel-opt $ :selected-slug store
+                notice $ :notice store
               div
                 {} $ :style $ {} (:display |flex) (:flex-direction |column) (:gap |12px)
+                if (.empty? notice)
+                  span $ {}
+                  div
+                    {} $ :class-name |toast
+                    <> notice
                 div
                   {} $ :class-name |card
                   div
@@ -221,24 +227,25 @@
                         <> "|CLI + WebMCP 协同控制台"
                       div
                         {} $ :class-name |muted
-                        <> "|日常流：`cercis login` → `cercis deploy` → `cercis verify` → `cercis promote`；面板可直接切鉴权、看报错与一键上线/回滚。"
+                        <> "|日常流：`cercis login` → `cercis deploy --verify` → `cercis promote`；面板可直接切鉴权、管理 CoW 快照与清理旧预览。"
                     button
                       {} $ :on-click $ on-op (ConsoleOp :refresh)
                       <> "|刷新状态"
-                if
-                  .empty? $ :apps store
+                div
+                  {} $ :class-name |card
                   div
-                    {} $ :class-name |card
-                    <> "|暂无应用。在终端运行 `cercis init my-app --template calcit-fullstack && cercis deploy --create-if-missing` 创建。"
-                  keyed-> ({})
-                    .map (:apps store)
-                      fn (a)
-                        let
-                            is-sel $ match sel-opt
-                              (:some s)
-                                = s $ :slug a
-                              (:none) false
-                          keyed-element (:slug a) (comp-app-row a is-sel)
+                    {} $ :style $ {} (:font-weight |700) (:margin-bottom |8px)
+                    <> "|应用列表"
+                  if
+                    .empty? $ :apps store
+                    div
+                      {} $ :class-name |muted
+                      <> "|尚无应用，可在本地运行 `cercis init --template calcit-fullstack && cercis deploy --create-if-missing --verify`。"
+                    keyed-> ({})
+                      .map (:apps store)
+                        fn (app)
+                          keyed-element (:slug app)
+                            comp-app-row app $ = sel-opt $ Some (:slug app)
                 match sel-opt
                   (:none)
                     span $ {}
@@ -246,8 +253,14 @@
                     div
                       {} $ :class-name |card
                       div
-                        {} $ :style $ {} (:font-weight |700) (:margin-bottom |8px)
-                        <> $ str "|快照版本时间线 · " slug
+                        {} (:class-name |between)
+                          :style $ {} $ :margin-bottom |8px
+                        span
+                          {} $ :style $ {} (:font-weight |700)
+                          <> $ str "|快照版本时间线 · " slug
+                        button
+                          {} $ :on-click $ on-op (ConsoleOp :prune-revs slug)
+                          <> "|清理旧预览 (保留3个)"
                       if
                         .empty? $ :revisions store
                         div
@@ -259,6 +272,7 @@
                               keyed-element
                                 str $ :seq r
                                 comp-rev-row slug r
+                      comp-db-section slug store
                       div
                         {} $ :style $ {} (:font-weight |700) (:margin-top |14px) (:margin-bottom |6px) (:color |#b91c1c)
                         <> "|最近报错聚合（WASI 5xx / Trap / 前端异常）"
@@ -271,14 +285,18 @@
                           .map (:errors store)
                             fn (e)
                               keyed-element
-                                str (:rev e) |- (:path e) |- $ :message e
+                                str (:rev e) |- (:path e) |- (:request-id e) |- $ :message e
                                 div
                                   {} $ :style $ {} (:padding "|6px 10px") (:margin-bottom |6px) (:border-radius |8px) (:background |#fef2f2) (:font-size |12.5px) (:color |#991b1b)
                                   <> $ str |[r
                                     str $ :rev e
-                                    , "| " (:source e) "|] " (:method e) "| " (:path e) "| -> "
-                                      str $ :status e
-                                      , "| · " $ :message e
+                                    , "| " (:source e)
+                                      if
+                                        .empty? $ :request-id e
+                                        , | $ str "| " $ :request-id e
+                                      , "|] " (:method e) "| " (:path e) "| -> "
+                                        str $ :status e
+                                        , "| · " $ :message e
                       div
                         {} $ :style $ {} (:font-weight |700) (:margin-top |14px) (:margin-bottom |6px)
                         <> "|最近 WASI 运行日志"
@@ -293,7 +311,7 @@
                               keyed-element
                                 str (:rev l) |- (:path l) |- $ :duration-ms l
                                 div
-                                  {} $ :style $ {} (:padding "|4px 0") (:font-size |12.5px) (:font-family |ui-monospace,monospace)
+                                  {} $ :style $ {} (:padding "|6px 10px") (:margin-bottom |6px) (:border-radius |8px) (:background |#f8fafc) (:font-size |12.5px)
                                   <> $ str |[r
                                     str $ :rev l
                                     , "|] " (:method l) "| " (:path l) "| -> "
@@ -301,6 +319,67 @@
                                       , "| ("
                                         str $ :duration-ms l
                                         , "|ms)"
+        'comp-db-section $ %{} 'CodeEntry $ :code
+          quote $ defn comp-db-section (slug store)
+            fn-type $ Fn String ConsoleStore $ -> Element
+            div
+              {} $ :style $ {} (:margin-top |14px) (:padding-top |12px) (:border-top "|1px solid #e2e8f0")
+              div
+                {} $ :class-name |between
+                div
+                  {} $ :class-name |row
+                  span
+                    {} $ :style $ {} (:font-weight |700)
+                    <> "|数据库 & 终端用户"
+                  span
+                    {} $ :class-name "|badge badge-primary"
+                    <> $ str "|注册用户: " $ str (:app-users-count store)
+                button
+                  {} $ :on-click $ on-op (ConsoleOp :create-db-snapshot slug)
+                  <> "|+ 创建 CoW 快照"
+              div
+                {} (:class-name |row)
+                  :style $ {} $ :margin-top |8px
+                if
+                  .empty? $ :db-tables store
+                  span
+                    {} $ :class-name |muted
+                    <> "|暂无用户数据表"
+                  keyed-> ({})
+                    .map (:db-tables store)
+                      fn (t)
+                        keyed-element (:name t)
+                          span
+                            {} $ :class-name |badge
+                            <> $ str (:name t) "| ("
+                              str $ :rows t
+                              , "| 行)"
+              div
+                {} $ :style $ {} (:font-weight |600) (:font-size |13px) (:margin-top |10px) (:margin-bottom |6px)
+                <> "|CoW 数据库快照（一键恢复会自动先做安全备份）"
+              if
+                .empty? $ :db-snapshots store
+                div
+                  {} $ :class-name |muted
+                  <> "|尚无快照，可点击右上角创建"
+                keyed-> ({})
+                  .map (:db-snapshots store)
+                    fn (s)
+                      keyed-element (:name s)
+                        div
+                          {} (:class-name |between)
+                            :style $ {} (:padding "|6px 10px") (:margin-bottom |6px) (:border-radius |8px) (:background |#f8fafc) (:font-size |12.5px)
+                          div
+                            {} $ :class-name |row
+                            code ({})
+                              <> $ :name s
+                            span
+                              {} $ :class-name |badge
+                              <> $ :kind s
+                          button
+                            {} $ :on-click $ on-op
+                              ConsoleOp :restore-db-snapshot slug $ :name s
+                            <> "|一键恢复"
         'comp-rev-row $ %{} 'CodeEntry $ :code
           quote $ defn comp-rev-row (slug r)
             fn-type $ Fn String RevSummary $ -> Element
@@ -451,6 +530,62 @@
                               assoc :selected-slug $ Some slug
                               assoc :revisions revs
                         _ &unit
+                      ajax/get-json! (str |/api/v1/apps/ slug |/db/tables)
+                        fn (tres)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          match tres
+                            (:ok tdoc)
+                              match tdoc
+                                (:object tm)
+                                  let
+                                      tbls $ match (.get tm |tables)
+                                        (:some tv)
+                                          match tv
+                                            (:array tarr)
+                                              parse-tables-loop tarr 0 (.len tarr) ([])
+                                            _ $ []
+                                        (:none) ([])
+                                    reset! *store $ assoc @*store :db-tables tbls
+                                    on-done!
+                                _ &unit
+                            (:err _te) &unit
+                      ajax/get-json! (str |/api/v1/apps/ slug |/db/snapshots)
+                        fn (sres)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          match sres
+                            (:ok sdoc)
+                              match sdoc
+                                (:object sm)
+                                  let
+                                      snaps $ match (.get sm |snapshots)
+                                        (:some sv)
+                                          match sv
+                                            (:array sarr)
+                                              parse-snapshots-loop sarr 0 (.len sarr) ([])
+                                            _ $ []
+                                        (:none) ([])
+                                    reset! *store $ assoc @*store :db-snapshots snaps
+                                    on-done!
+                                _ &unit
+                            (:err _se) &unit
+                      ajax/get-json! (str |/api/v1/apps/ slug |/auth-users)
+                        fn (ures)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          match ures
+                            (:ok udoc)
+                              match udoc
+                                (:object um)
+                                  let
+                                      ucnt $ match (.get um |users)
+                                        (:some uv)
+                                          match uv
+                                            (:array uarr) (.len uarr)
+                                            _ 0
+                                        (:none) 0
+                                    reset! *store $ assoc @*store :app-users-count ucnt
+                                    on-done!
+                                _ &unit
+                            (:err _ue) &unit
                       ajax/get-json! (str |/api/v1/apps/ slug |/errors?limit=15)
                         fn (eres)
                           fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
@@ -600,7 +735,7 @@
                 match elem
                   (:object m)
                     let
-                        item $ ErrorItem :app-slug (jstr m |app_slug |-) :rev (jnum m |revision_seq 0) :source (jstr m |source |-) :method (jstr m |method |-) :path (jstr m |path |/) :status (jnum m |status 500) :message $ jstr m |message |
+                        item $ ErrorItem :app-slug (jstr m |app_slug |-) :rev (jnum m |revision_seq 0) :source (jstr m |source |-) :method (jstr m |method |-) :path (jstr m |path |/) :status (jnum m |status 500) :message (jstr m |message |) :request-id $ jstr m |request_id |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
         'parse-logs-loop $ %{} 'CodeEntry $ :code
@@ -627,6 +762,32 @@
                   (:object m)
                     let
                         item $ RevSummary :seq (jnum m |seq 0) :status (jstr m |status |-) :summary (jstr m |summary |) :clone-mode (jstr m |clone_mode |-) :preview-url (jstr m |preview_url |#) :verified? (jbool m |verified false) :verify-summary $ jstr m |verify_summary |
+                      recur arr (+ idx 1) total $ .append acc item
+                  _ $ recur arr (+ idx 1) total acc
+        'parse-snapshots-loop $ %{} 'CodeEntry $ :code
+          quote $ defn parse-snapshots-loop (arr idx total acc)
+            fn-type $ Fn (List JsonValue) Number Number (List DbSnapshotItem)
+              -> $ List DbSnapshotItem
+            if (>= idx total) acc $ match (.get arr idx)
+              (:none) acc
+              (:some elem)
+                match elem
+                  (:object m)
+                    let
+                        item $ DbSnapshotItem :name (jstr m |name |-) :kind (jstr m |kind |-) :bytes $ jnum m |bytes 0
+                      recur arr (+ idx 1) total $ .append acc item
+                  _ $ recur arr (+ idx 1) total acc
+        'parse-tables-loop $ %{} 'CodeEntry $ :code
+          quote $ defn parse-tables-loop (arr idx total acc)
+            fn-type $ Fn (List JsonValue) Number Number (List DbTableItem)
+              -> $ List DbTableItem
+            if (>= idx total) acc $ match (.get arr idx)
+              (:none) acc
+              (:some elem)
+                match elem
+                  (:object m)
+                    let
+                        item $ DbTableItem :name (jstr m |name |-) :rows $ jnum m |rows 0
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
         'read-event-value $ %{} 'CodeEntry $ :code
@@ -663,6 +824,7 @@
                         JsonValue :object $ {} $ |revision_seq (JsonValue :number seq)
                         fn (_res)
                           fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已上线 " slug "| r" (str seq)
                           bootstrap! $ fn ()
                             fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
                             load-app-detail! slug render-app!
@@ -671,6 +833,7 @@
                         JsonValue :object $ {}
                         fn (_res)
                           fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已回滚 " slug
                           bootstrap! $ fn ()
                             fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
                             load-app-detail! slug render-app!
@@ -679,6 +842,28 @@
                         str |/api/v1/apps/ slug |/revisions/ $ str seq
                         fn (_res)
                           fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已删除预览 " slug "| r" (str seq)
+                          load-app-detail! slug render-app!
+                    (:prune-revs slug)
+                      ajax/post-json! (str |/api/v1/apps/ slug |/revisions/prune)
+                        JsonValue :object $ {} $ |keep (JsonValue :number 3)
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已清理 " slug "| 旧预览版本（保留最近 3 个）"
+                          load-app-detail! slug render-app!
+                    (:create-db-snapshot slug)
+                      ajax/post-json! (str |/api/v1/apps/ slug |/db/snapshots)
+                        JsonValue :object $ {} $ |label (JsonValue :string |console)
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已为 " slug "| 创建 CoW 数据库快照"
+                          load-app-detail! slug render-app!
+                    (:restore-db-snapshot slug snap)
+                      ajax/post-json! (str |/api/v1/apps/ slug |/db/restore)
+                        JsonValue :object $ {} $ |snapshot_name (JsonValue :string snap)
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          reset! *store $ assoc @*store :notice $ str "|已恢复 " slug "| 数据库快照：" snap
                           load-app-detail! slug render-app!
                     (:toggle-app-auth app)
                       let
@@ -740,11 +925,11 @@
                       bootstrap! on-done!
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.main $ :require
-          app.schema :refer $ AppSummary CliAuthPrompt ConsoleOp ConsoleStore ErrorItem LogItem RevSummary UserInfo initial-store jbool jnum jstr
+          app.schema :refer $ AppSummary CliAuthPrompt ConsoleOp ConsoleStore DbSnapshotItem DbTableItem ErrorItem LogItem RevSummary UserInfo initial-store jbool jnum jstr
           app.webmcp :refer $ use-cercis-webmcp
           js-ffi.ajax :as ajax
           js-ffi.browser :refer $ location-replace! location-snapshot
-          respo.core :refer $ <> a button clear-cache! defcomp div input keyed-> keyed-element pre render! span
+          respo.core :refer $ <> a button clear-cache! code defcomp div input keyed-> keyed-element pre render! span
           respo.dom :refer $ DomElement
           respo.ffi.browser :refer $ query-selector
           respo.schema :refer $ Component Element RespoEvent
@@ -757,7 +942,7 @@
           :code $ quote $ defstruct CliAuthPrompt (:user-code String) (:client-label String) (:status String)
           :schema $ quote StructDef
         'ConsoleOp $ %{} 'CodeEntry
-          :code $ quote $ defenum ConsoleOp (:set-username String) (:set-email String) (:set-password String) (:toggle-register) (:submit-auth) (:logout) (:approve-cli String) (:select-app String) (:promote-rev String Number) (:rollback-app String) (:delete-rev String Number) (:toggle-app-auth AppSummary) (:refresh)
+          :code $ quote $ defenum ConsoleOp (:set-username String) (:set-email String) (:set-password String) (:toggle-register) (:submit-auth) (:logout) (:approve-cli String) (:select-app String) (:promote-rev String Number) (:rollback-app String) (:delete-rev String Number) (:prune-revs String) (:create-db-snapshot String) (:restore-db-snapshot String String) (:toggle-app-auth AppSummary) (:refresh)
           :schema $ quote EnumDef
         'ConsoleStore $ %{} 'CodeEntry
           :code $ quote $ defstruct ConsoleStore (:bootstrapping? Bool) (:bootstrap-needed? Bool) (:register-mode? Bool)
@@ -772,9 +957,18 @@
             :revisions $ List RevSummary
             :logs $ List LogItem
             :errors $ List ErrorItem
+            :db-tables $ List DbTableItem
+            :db-snapshots $ List DbSnapshotItem
+            :app-users-count Number
+          :schema $ quote StructDef
+        'DbSnapshotItem $ %{} 'CodeEntry
+          :code $ quote $ defstruct DbSnapshotItem (:name String) (:kind String) (:bytes Number)
+          :schema $ quote StructDef
+        'DbTableItem $ %{} 'CodeEntry
+          :code $ quote $ defstruct DbTableItem (:name String) (:rows Number)
           :schema $ quote StructDef
         'ErrorItem $ %{} 'CodeEntry
-          :code $ quote $ defstruct ErrorItem (:app-slug String) (:rev Number) (:source String) (:method String) (:path String) (:status Number) (:message String)
+          :code $ quote $ defstruct ErrorItem (:app-slug String) (:rev Number) (:source String) (:method String) (:path String) (:status Number) (:message String) (:request-id String)
           :schema $ quote StructDef
         'LogItem $ %{} 'CodeEntry
           :code $ quote $ defstruct LogItem (:rev Number) (:method String) (:path String) (:status Number) (:duration-ms Number) (:stderr String)
@@ -788,7 +982,7 @@
         'initial-store $ %{} 'CodeEntry $ :code
           quote $ defn initial-store ()
             fn-type $ Fn $ -> ConsoleStore
-            ConsoleStore :bootstrapping? true :bootstrap-needed? false :register-mode? false :user None :username-draft | :email-draft | :password-draft | :notice | :cli-prompt None :apps ([]) :selected-slug None :revisions ([]) :logs ([]) :errors $ []
+            ConsoleStore :bootstrapping? true :bootstrap-needed? false :register-mode? false :user None :username-draft | :email-draft | :password-draft | :notice | :cli-prompt None :apps ([]) :selected-slug None :revisions ([]) :logs ([]) :errors ([]) :db-tables ([]) :db-snapshots ([]) :app-users-count 0
         'jbool $ %{} 'CodeEntry $ :code
           quote $ defn jbool (m key fallback)
             fn-type $ Fn (Map String JsonValue) String Bool $ -> Bool
@@ -966,6 +1160,71 @@
                           JsonValue :object $ {} $ |user_code (JsonValue :string code)
                           fn (_res) (on-refresh!)
                         Result :ok $ str "|{\"dispatched\":\"approve_cli_device\",\"user_code\":\"" code "|\"}"
+              WebMcpTool :name |cercis_prune_revisions :description "|Prune old unpinned preview/archived revisions and reclaim their CoW databases." :input-schema
+                schema-object "|Prune revisions parameters"
+                  {}
+                    |slug $ schema-string "|Application slug"
+                    |keep $ schema-int "|Number of newest non-active revisions to keep (default 3)"
+                  [] |slug
+                , :annotations (mutate-annotations) :handler $ fn (args)
+                  fn-type $ Fn (Map String JsonValue)
+                    -> $ Result String String
+                    :features :io :js-ffi :state
+                  let
+                      slug $ .trim $ jstr args |slug |
+                      keep $ jnum args |keep 3
+                    if (.empty? slug) (Result :err "|slug is required")
+                      do
+                        ajax/post-json! (str |/api/v1/apps/ slug |/revisions/prune)
+                          JsonValue :object $ {} $ |keep (JsonValue :number keep)
+                          fn (_res) (on-refresh!)
+                        Result :ok $ str "|{\"dispatched\":\"prune_revisions\",\"slug\":\"" slug "|\",\"keep\":" (str keep) |}
+              WebMcpTool :name |cercis_create_db_snapshot :description "|Create an instant CoW database snapshot for an application's UnionID production database." :input-schema
+                schema-object "|Create DB snapshot parameters"
+                  {}
+                    |slug $ schema-string "|Application slug"
+                    |label $ schema-string "|Optional short snapshot label"
+                  [] |slug
+                , :annotations (mutate-annotations) :handler $ fn (args)
+                  fn-type $ Fn (Map String JsonValue)
+                    -> $ Result String String
+                    :features :io :js-ffi :state
+                  let
+                      slug $ .trim $ jstr args |slug |
+                      label $ .trim $ jstr args |label |webmcp
+                    if (.empty? slug) (Result :err "|slug is required")
+                      do
+                        ajax/post-json! (str |/api/v1/apps/ slug |/db/snapshots)
+                          JsonValue :object $ {} $ |label (JsonValue :string label)
+                          fn (_res) (on-refresh!)
+                        Result :ok $ str "|{\"dispatched\":\"create_db_snapshot\",\"slug\":\"" slug "|\",\"label\":\"" label "|\"}"
+              WebMcpTool :name |cercis_list_db_tables :description "|Inspect currently loaded DB tables, CoW snapshots, and end-user count for the selected application (read-only)." :input-schema
+                schema-object "|No arguments required" ({}) ([])
+                , :annotations (read-annotations) :handler $ fn (_args)
+                  fn-type $ Fn (Map String JsonValue)
+                    -> $ Result String String
+                    :features :io :state
+                  let
+                      st @*live-store
+                      tables-json $ .map (:db-tables st)
+                        fn (t)
+                          JsonValue :object $ {}
+                            |name $ JsonValue :string $ :name t
+                            |rows $ JsonValue :number $ :rows t
+                      snaps-json $ .map (:db-snapshots st)
+                        fn (s)
+                          JsonValue :object $ {}
+                            |name $ JsonValue :string $ :name s
+                            |kind $ JsonValue :string $ :kind s
+                            |bytes $ JsonValue :number $ :bytes s
+                      doc $ JsonValue :object $ {}
+                        |selected_slug $ match (:selected-slug st)
+                          (:some s) (JsonValue :string s)
+                          (:none) (JsonValue :null)
+                        |app_users_count $ JsonValue :number $ :app-users-count st
+                        |tables $ JsonValue :array tables-json
+                        |snapshots $ JsonValue :array snaps-json
+                    Result :ok $ .to-json doc
         'mutate-annotations $ %{} 'CodeEntry $ :code
           quote $ defn mutate-annotations ()
             fn-type $ Fn $ -> ToolAnnotations

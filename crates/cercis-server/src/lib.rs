@@ -3334,12 +3334,33 @@ async fn serve_tenant_request(
     raw_host: &str,
     req: Request,
 ) -> Response {
+    let wants_html = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"))
+        && !req.uri().path().starts_with("/api/")
+        && !req.uri().path().starts_with("/_cercis/");
+    let req_id_hint = req
+        .headers()
+        .get("x-cercis-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(str::to_owned)
+        .unwrap_or_else(generate_short_request_id);
+
     let app = match state.meta.get_app_by_slug(slug) {
         Ok(Some(app)) => app,
         Ok(None) => {
-            return error_response(CercisError::not_found(format!(
-                "application '{slug}' does not exist"
-            )));
+            return tenant_error_response(
+                state,
+                wants_html,
+                slug,
+                &req_id_hint,
+                CercisError::not_found(format!("application '{slug}' does not exist")),
+                "应用不存在",
+            );
         }
         Err(e) => return error_response(e),
     };
@@ -3348,18 +3369,32 @@ async fn serve_tenant_request(
     let target_seq = match preview_seq.or(app.active_revision_seq) {
         Some(seq) => seq,
         None => {
-            return error_response(CercisError::not_found(format!(
-                "application '{slug}' has no active production revision yet"
-            )));
+            return tenant_error_response(
+                state,
+                wants_html,
+                slug,
+                &req_id_hint,
+                CercisError::not_found(format!(
+                    "application '{slug}' has no active production revision yet"
+                )),
+                "应用尚未发布正式主版本（请先通过 cercis promote 上线，或访问预览域名）",
+            );
         }
     };
 
     let rev = match state.meta.get_revision(app.id, target_seq) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return error_response(CercisError::not_found(format!(
-                "revision r{target_seq} of '{slug}' does not exist"
-            )));
+            return tenant_error_response(
+                state,
+                wants_html,
+                slug,
+                &req_id_hint,
+                CercisError::not_found(format!(
+                    "revision r{target_seq} of '{slug}' does not exist"
+                )),
+                "指定的预览版本不存在",
+            );
         }
         Err(e) => return error_response(e),
     };
@@ -3367,10 +3402,17 @@ async fn serve_tenant_request(
     if rev.status == RevisionStatus::Expired
         || (!is_production && rev.expires_at_ms.is_some_and(|exp| exp <= now_ms()))
     {
-        return error_response(CercisError::new(
-            "E_GONE",
-            format!("preview revision r{target_seq} of '{slug}' has expired"),
-        ));
+        return tenant_error_response(
+            state,
+            wants_html,
+            slug,
+            &req_id_hint,
+            CercisError::new(
+                "E_GONE",
+                format!("preview revision r{target_seq} of '{slug}' has expired"),
+            ),
+            "该 CoW 预览分支已过期并自动回收（可重新部署或访问正式主域名）",
+        );
     }
 
     let method = req.method().clone();
@@ -3720,6 +3762,52 @@ fn generate_short_request_id() -> String {
     let _ = getrandom::fill(&mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("req_{hex}")
+}
+
+fn tenant_error_response(
+    state: &ServerState,
+    wants_html: bool,
+    slug: &str,
+    request_id: &str,
+    err: CercisError,
+    zh_title: &str,
+) -> Response {
+    if !wants_html {
+        return error_response(err);
+    }
+    let status = match err.code.as_str() {
+        "E_GONE" => StatusCode::GONE,
+        "E_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "E_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    let console_url = state.format_host_url(None);
+    let escaped_msg = err
+        .message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{zh_title} · Cercis Apps</title>
+<style>body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
+.card{{max-width:460px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;box-shadow:0 4px 20px rgba(15,23,42,.05)}}
+h2{{margin:0 0 8px;font-size:19px}} p{{margin:0 0 12px;color:#475569;font-size:14px;line-height:1.5}}
+code{{background:#f1f5f9;padding:2px 6px;border-radius:6px;font-size:12px}}
+.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px;font-weight:600;margin-right:8px}}
+.sec{{background:#f1f5f9;color:#0f172a;border:none;cursor:pointer;padding:8px 12px;border-radius:8px;font-size:13px}}</style></head>
+<body><div class="card">
+  <h2>{zh_title}</h2>
+  <p>{escaped_msg}</p>
+  <p>排障追踪 ID：<code id="rid">{request_id}</code></p>
+  <p style="font-size:12px;color:#64748b">开发者排查命令：<code>cercis doctor {slug}</code> 或 <code>cercis logs {slug} --request-id {request_id}</code></p>
+  <div style="margin-top:16px">
+    <a class="btn" href="{console_url}">打开管理控制台</a>
+    <button class="sec" onclick="navigator.clipboard&&navigator.clipboard.writeText('cercis logs {slug} --request-id {request_id}');this.textContent='已复制排查命令'">复制排查命令</button>
+  </div>
+</div></body></html>"#
+    );
+    (status, [("x-cercis-request-id", request_id)], Html(html)).into_response()
 }
 
 #[derive(Deserialize)]

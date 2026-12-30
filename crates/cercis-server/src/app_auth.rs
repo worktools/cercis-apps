@@ -626,7 +626,7 @@ fn render_hosted_auth_ui(app_name: &str, slug: &str, allow_signup: bool) -> Stri
         ""
     };
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -653,6 +653,16 @@ fn render_hosted_auth_ui(app_name: &str, slug: &str, allow_signup: bool) -> Stri
       <p style="font-size:14px;margin:0 0 10px">当前已登录：<strong id="cur-user"></strong></p>
       <button type="button" id="gen-qr-btn">生成手机扫码登录二维码（90 秒有效）</button>
       <div id="qr-box"></div>
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid #e2e8f0">
+        <button type="button" id="toggle-pw-btn" class="sec">修改密码</button>
+        <form id="pw-form" style="display:none;margin-top:10px">
+          <input id="old-pw" type="password" placeholder="当前密码" autocomplete="current-password" required />
+          <input id="new-pw" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password" required />
+          <div class="err" id="pw-msg"></div>
+          <button type="submit">确认修改密码</button>
+        </form>
+        <button type="button" id="logout-btn" class="sec" style="color:#b91c1c">退出登录</button>
+      </div>
       <button type="button" class="sec" onclick="location.replace('/')">返回应用首页</button>
     </div>
     <form id="f">
@@ -674,10 +684,51 @@ fn render_hosted_auth_ui(app_name: &str, slug: &str, allow_signup: bool) -> Stri
         .then(d => {{
           if (d && d.ok && d.user) {{
             document.getElementById("logged-in-panel").style.display = "block";
-            document.getElementById("cur-user").textContent = d.user.username;
+            document.getElementById("f").style.display = "none";
+            document.getElementById("cur-user").textContent = d.user.username + " (" + d.user.role + ")";
           }}
         }}).catch(() => {{}});
     }}
+    document.getElementById("toggle-pw-btn").onclick = () => {{
+      const pf = document.getElementById("pw-form");
+      pf.style.display = pf.style.display === "none" ? "block" : "none";
+      document.getElementById("pw-msg").textContent = "";
+    }};
+    document.getElementById("pw-form").onsubmit = async (ev) => {{
+      ev.preventDefault();
+      const msgEl = document.getElementById("pw-msg");
+      msgEl.style.color = "#b91c1c";
+      msgEl.textContent = "";
+      const tok = localStorage.getItem("cercis_app_token");
+      const resp = await fetch("/_cercis/auth/change-password", {{
+        method: "POST",
+        headers: {{ "content-type": "application/json", Authorization: "Bearer " + tok }},
+        body: JSON.stringify({{
+          current_password: document.getElementById("old-pw").value,
+          new_password: document.getElementById("new-pw").value,
+        }}),
+      }});
+      const d = await resp.json();
+      if (!resp.ok || !d.ok) {{
+        msgEl.textContent = (d.error && d.error.message) || "修改失败";
+        return;
+      }}
+      msgEl.style.color = "#15803d";
+      msgEl.textContent = "密码已更新";
+      document.getElementById("old-pw").value = "";
+      document.getElementById("new-pw").value = "";
+    }};
+    document.getElementById("logout-btn").onclick = async () => {{
+      const tok = localStorage.getItem("cercis_app_token");
+      if (tok) {{
+        await fetch("/_cercis/auth/logout", {{
+          method: "POST",
+          headers: {{ Authorization: "Bearer " + tok }},
+        }}).catch(() => {{}});
+      }}
+      localStorage.removeItem("cercis_app_token");
+      location.reload();
+    }};
     document.getElementById("gen-qr-btn").onclick = async () => {{
       const tok = localStorage.getItem("cercis_app_token");
       const resp = await fetch("/_cercis/auth/qr/issue", {{
@@ -748,6 +799,6 @@ fn render_hosted_auth_ui(app_name: &str, slug: &str, allow_signup: bool) -> Stri
     }};
   </script>
 </body>
-</html>"#
+</html>"##
     )
 }

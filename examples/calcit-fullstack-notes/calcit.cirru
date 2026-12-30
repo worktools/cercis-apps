@@ -741,6 +741,10 @@
                           {} $ :style $ {} (:display |flex) (:align-items |center) (:gap |8px) (:font-size |12px) (:color |#475569)
                           span ({})
                             <> $ str (:auth-user store) "| (" (:auth-role store) "|)"
+                          a
+                            {} (:href |/_cercis/auth/ui?next=/)
+                              :style $ {} (:padding "|4px 10px") (:border-radius |8px) (:background |#eff6ff) (:color |#1d4ed8) (:text-decoration |none) (:font-weight |600)
+                            <> "|账号 / 扫码"
                           button
                             {}
                               :style $ {} (:padding "|4px 10px") (:background |#f1f5f9) (:color |#0f172a)
@@ -1195,7 +1199,7 @@
         quote $ ns app.web $ :require
           app.schema :refer $ NoteItem NoteStore UiOp initial-store json->note
           js-ffi.ajax :as ajax
-          respo.core :refer $ <> button clear-cache! defcomp div event-value input keyed-> keyed-element render! span
+          respo.core :refer $ <> a button clear-cache! defcomp div event-value input keyed-> keyed-element render! span
           respo.dom :refer $ DomElement
           respo.ffi.browser :refer $ query-selector
           respo.schema :refer $ Component Element RespoEvent
