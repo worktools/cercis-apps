@@ -755,10 +755,29 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         String::from_utf8_lossy(&verify_health.stderr)
     );
 
-    // 3. Insert a production note via the Calcit WASI 0.2 HTTP Component -> UnionID prod DB!
+    // 3. Register a production end-user via `/_cercis/auth/register` and insert a production note
+    //    via the Calcit WASI 0.2 HTTP Component -> UnionID prod DB!
+    let prod_reg: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/register"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .json(&serde_json::json!({
+            "username": "prod_owner",
+            "email": "owner@example.com",
+            "password": "prod-owner-pass-123",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prod_reg["ok"], true, "prod_reg: {prod_reg}");
+    let prod_user_tok = prod_reg["token"].as_str().unwrap().to_owned();
+
     let prod_post: serde_json::Value = http
         .post(format!("{cercis_url}/api/notes"))
         .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&prod_user_tok)
         .json(&serde_json::json!({ "title": "Prod Note 1", "tag": "work" }))
         .send()
         .await
@@ -914,6 +933,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let preview_post: serde_json::Value = http
         .post(format!("{cercis_url}/api/notes"))
         .header("x-cercis-host", "r2--notes.apps.topix.test")
+        .bearer_auth(&prod_user_tok)
         .json(&serde_json::json!({ "title": "Preview Dirty Note", "tag": "experiment" }))
         .send()
         .await
@@ -926,6 +946,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let preview_list: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))
         .header("x-cercis-host", "r2--notes.apps.topix.test")
+        .bearer_auth(&prod_user_tok)
         .send()
         .await
         .unwrap()
@@ -940,6 +961,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let prod_list_before_promote: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))
         .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&prod_user_tok)
         .send()
         .await
         .unwrap()
@@ -986,6 +1008,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let prod_list_after_promote: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))
         .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&prod_user_tok)
         .send()
         .await
         .unwrap()
@@ -1084,7 +1107,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     assert_eq!(app_reg["ok"], true, "app_reg: {app_reg}");
     let app_user_tok = app_reg["token"].as_str().unwrap().to_owned();
     assert!(app_user_tok.starts_with("cercis_u_"));
-    assert_eq!(app_reg["user"]["role"], "admin");
+    assert_eq!(app_reg["user"]["role"], "member");
 
     // 7d. `/_cercis/auth/me` and `/api/notes` succeed with `cercis_u_...` Bearer token!
     let app_me: serde_json::Value = http

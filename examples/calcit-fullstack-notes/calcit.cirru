@@ -35,18 +35,33 @@
             :draft-title String
             :draft-tag String
             :status String
+            :auth-token String
+            :auth-user String
+            :auth-role String
+            :auth-mode String
+            :auth-username String
+            :auth-email String
+            :auth-password String
+            :auth-error String
+            :auth-checking Bool
           :schema $ quote StructDef
         'UiOp $ %{} 'CodeEntry
           :code $ quote $ defenum UiOp (:set-title String) (:set-tag String)
             :set-notes $ List NoteItem
             :set-status String
             :create-note
+            :set-auth-username String
+            :set-auth-email String
+            :set-auth-password String
+            :toggle-auth-mode
+            :submit-auth
+            :logout
             :noop
           :schema $ quote EnumDef
         'initial-store $ %{} 'CodeEntry $ :code
           quote $ defn initial-store ()
             fn-type $ Fn $ -> NoteStore
-            NoteStore :notes ([]) :draft-title | :draft-tag |general :status "|Loading notes..."
+            NoteStore :notes ([]) :draft-title | :draft-tag |general :status "|Loading notes..." :auth-token | :auth-user | :auth-role | :auth-mode |login :auth-username | :auth-email | :auth-password | :auth-error | :auth-checking true
         'json->note $ %{} 'CodeEntry $ :code
           quote $ defn json->note (doc)
             fn-type $ Fn JsonValue $ -> (Option NoteItem)
@@ -255,6 +270,109 @@
         '*store $ %{} 'CodeEntry
           :code $ quote $ defref *store (initial-store)
           :schema $ quote $ Ref NoteStore
+        'auth-headers $ %{} 'CodeEntry $ :code
+          quote $ defn auth-headers (token)
+            fn-type $ Fn String $ -> (List ajax/AjaxHeader)
+            if (.empty? token) ([])
+              [] $ ajax/AjaxHeader :name |Authorization :value $ str "|Bearer " token
+        'check-session! $ %{} 'CodeEntry $ :code
+          quote $ defn check-session! (on-done!)
+            fn-type $ Fn
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            match (browser/storage-get |cercis_app_token)
+              (:none)
+                do
+                  reset! *store $ assoc @*store :auth-checking false
+                  on-done!
+              (:some tok)
+                if (.empty? tok)
+                  do
+                    reset! *store $ assoc @*store :auth-checking false
+                    on-done!
+                  ajax/request-json! (shared/HttpMethod :get) |/_cercis/auth/me (auth-headers tok) None $ fn (res)
+                    fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                    match res
+                      (:err _err) (clear-auth! "|请先登录" on-done!)
+                      (:ok doc)
+                        let
+                            uname $ read-user-field doc |username
+                            role $ read-user-field doc |role
+                          if (.empty? uname) (clear-auth! "|请先登录" on-done!)
+                            do
+                              reset! *store $ -> @*store (assoc :auth-token tok) (assoc :auth-user uname) (assoc :auth-role role) (assoc :auth-checking false) (assoc :auth-error |)
+                              fetch-notes! on-done!
+        'clear-auth! $ %{} 'CodeEntry $ :code
+          quote $ defn clear-auth! (msg on-done!)
+            fn-type $ Fn String
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            browser/storage-remove! |cercis_app_token
+            reset! *store $ -> @*store (assoc :auth-token |) (assoc :auth-user |) (assoc :auth-role |) (assoc :auth-checking false) (assoc :auth-error msg)
+              assoc :notes $ []
+            on-done!
+        'comp-auth-gate $ %{} 'CodeEntry
+          :code $ quote $ defn comp-auth-gate (store)
+            fn-type $ Fn NoteStore (-> Element) (:features :io :js-ffi :state)
+            let
+                is-reg $ = (:auth-mode store) |register
+                err-msg $ :auth-error store
+              div
+                {} $ :class-name |wrap
+                div
+                  {} $ :class-name |card
+                  div
+                    {} $ :style $ {} (:font-size |18px) (:font-weight |600)
+                    <> "|Calcit Full-Stack Notes · 应用独立登录"
+                  div
+                    {} $ :style $ {} (:font-size |13px) (:color |#64748b) (:margin-top |6px) (:margin-bottom |14px)
+                    <> "|请通过 /_cercis/auth 登录或注册应用账号后进入页面"
+                  div
+                    {} $ :style $ {} (:display |flex) (:flex-direction |column) (:gap |10px)
+                    input $ {} (:placeholder "|用户名")
+                      :value $ :auth-username store
+                      :on-input $ fn (e d!)
+                        fn-type $ Fn RespoEvent
+                          Fn UiOp (-> Unit) (:features :io :state)
+                          -> Unit
+                          :features :io :js-ffi :state
+                        d! $ UiOp :set-auth-username $ read-event-value e
+                    if is-reg
+                      input $ {} (:placeholder "|邮箱（可选）")
+                        :value $ :auth-email store
+                        :on-input $ fn (e d!)
+                          fn-type $ Fn RespoEvent
+                            Fn UiOp (-> Unit) (:features :io :state)
+                            -> Unit
+                            :features :io :js-ffi :state
+                          d! $ UiOp :set-auth-email $ read-event-value e
+                      div $ {}
+                    input $ {} (:placeholder "|密码（至少 8 位）") (:type |password)
+                      :value $ :auth-password store
+                      :on-input $ fn (e d!)
+                        fn-type $ Fn RespoEvent
+                          Fn UiOp (-> Unit) (:features :io :state)
+                          -> Unit
+                          :features :io :js-ffi :state
+                        d! $ UiOp :set-auth-password $ read-event-value e
+                    if (.empty? err-msg)
+                      div $ {}
+                      div
+                        {} $ :style $ {} (:color |#b91c1c) (:font-size |13px)
+                        <> err-msg
+                    div
+                      {} $ :class-name |row
+                      button
+                        {} $ :on-click $ on-op (UiOp :submit-auth)
+                        <> $ if is-reg "|注册并进入" "|登录"
+                      button
+                        {}
+                          :style $ {} (:background |#f1f5f9) (:color |#0f172a)
+                          :on-click $ on-op $ UiOp :toggle-auth-mode
+                        <> $ if is-reg "|返回登录" "|切换到注册"
+          :schema $ quote $ Fn NoteStore (-> Element) (:features :io :js-ffi :state)
         'comp-note-row $ %{} 'CodeEntry $ :code
           quote $ defn comp-note-row (item)
             fn-type $ Fn NoteItem $ -> Element
@@ -268,43 +386,63 @@
                   <> $ str |# $ :tag item
         'comp-root $ %{} 'CodeEntry
           :code $ quote $ defcomp comp-root (store)
-            div
-              {} $ :class-name |wrap
+            if (:auth-checking store)
               div
-                {} $ :class-name |card
-                div ({})
-                  <> "|Calcit Full-Stack Notes · Respo + WASI 0.2 + UnionID CoW"
+                {} $ :class-name |wrap
                 div
-                  {} $ :style $ {} (:font-size |12px) (:color |#64748b) (:margin-top |4px)
-                  <> $ :status store
-              div
-                {} $ :class-name |row
-                input $ {} (:placeholder "|输入一条快照笔记...")
-                  :value $ :draft-title store
-                  :on-input $ fn (e d!)
-                    fn-type $ Fn RespoEvent
-                      Fn UiOp (-> Unit) (:features :io :state)
-                      -> Unit
-                      :features :io :js-ffi :state
-                    d! $ UiOp :set-title $ read-event-value e
-                input $ {} (:placeholder "|标签")
-                  :value $ :draft-tag store
-                  :style $ {} $ :max-width |120px
-                  :on-input $ fn (e d!)
-                    fn-type $ Fn RespoEvent
-                      Fn UiOp (-> Unit) (:features :io :state)
-                      -> Unit
-                      :features :io :js-ffi :state
-                    d! $ UiOp :set-tag $ read-event-value e
-                button
-                  {} $ :on-click $ on-op (UiOp :create-note)
-                  <> "|新增"
-              keyed-> ({})
-                .map (:notes store)
-                  fn (item)
-                    keyed-element
-                      str $ :id item
-                      comp-note-row item
+                  {} $ :class-name |card
+                  <> "|正在校验登录状态..."
+              if
+                .empty? $ :auth-user store
+                comp-auth-gate store
+                div
+                  {} $ :class-name |wrap
+                  div
+                    {} $ :class-name |card
+                    div
+                      {} $ :style $ {} (:display |flex) (:justify-content |space-between) (:align-items |center) (:gap |8px)
+                      div ({})
+                        <> "|Calcit Full-Stack Notes · Respo + WASI 0.2 + UnionID CoW"
+                      div
+                        {} $ :style $ {} (:display |flex) (:align-items |center) (:gap |8px) (:font-size |12px) (:color |#475569)
+                        span ({})
+                          <> $ str (:auth-user store) "| (" (:auth-role store) "|)"
+                        button
+                          {}
+                            :style $ {} (:padding "|4px 10px") (:background |#f1f5f9) (:color |#0f172a)
+                            :on-click $ on-op $ UiOp :logout
+                          <> "|退出"
+                    div
+                      {} $ :style $ {} (:font-size |12px) (:color |#64748b) (:margin-top |4px)
+                      <> $ :status store
+                  div
+                    {} $ :class-name |row
+                    input $ {} (:placeholder "|输入一条快照笔记...")
+                      :value $ :draft-title store
+                      :on-input $ fn (e d!)
+                        fn-type $ Fn RespoEvent
+                          Fn UiOp (-> Unit) (:features :io :state)
+                          -> Unit
+                          :features :io :js-ffi :state
+                        d! $ UiOp :set-title $ read-event-value e
+                    input $ {} (:placeholder "|标签")
+                      :value $ :draft-tag store
+                      :style $ {} $ :max-width |120px
+                      :on-input $ fn (e d!)
+                        fn-type $ Fn RespoEvent
+                          Fn UiOp (-> Unit) (:features :io :state)
+                          -> Unit
+                          :features :io :js-ffi :state
+                        d! $ UiOp :set-tag $ read-event-value e
+                    button
+                      {} $ :on-click $ on-op (UiOp :create-note)
+                      <> "|新增"
+                  keyed-> ({})
+                    .map (:notes store)
+                      fn (item)
+                        keyed-element
+                          str $ :id item
+                          comp-note-row item
           :schema $ quote $ Fn NoteStore (-> Component) (:features :io :js-ffi :state)
         'fetch-notes! $ %{} 'CodeEntry $ :code
           quote $ defn fetch-notes! (on-done!)
@@ -312,48 +450,53 @@
               Fn (-> Unit) (:features :io :js-ffi :state)
               -> Unit
               :features :io :js-ffi :state
-            ajax/get-json! |/api/notes $ fn (res)
-              fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
-              match res
-                (:err err)
-                  do
-                    reset! *store $ assoc @*store :status $ str "|Load error: " (:message err)
-                    on-done!
-                (:ok doc)
-                  do
-                    match doc
-                      (:object m)
-                        let
-                            rev $ match (.get m |revision)
-                              (:some rv)
-                                match rv
-                                  (:string s) s
-                                  _ |-
-                              (:none) |-
-                            env-label $ match (.get m |env)
-                              (:some ev)
-                                match ev
-                                  (:string s) s
-                                  _ |-
-                              (:none) |-
-                            items $ match (.get m |notes)
-                              (:some nv)
-                                match nv
-                                  (:array arr)
-                                    parse-notes-list arr 0 (.len arr) ([])
-                                  _ $ []
-                              (:none) ([])
-                          reset! *store $ -> @*store (assoc :notes items)
-                            assoc :status $ str "|Active " rev "| (" env-label "|) · "
-                              str $ .len items
-                              , "| note(s)"
-                      _ &unit
-                    on-done!
+            let
+                tok $ :auth-token @*store
+              ajax/request-json! (shared/HttpMethod :get) |/api/notes (auth-headers tok) None $ fn (res)
+                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                match res
+                  (:err err)
+                    if
+                      = (:status err) 401
+                      clear-auth! "|请先登录后访问笔记" on-done!
+                      do
+                        reset! *store $ assoc @*store :status $ str "|Load error: " (:message err)
+                        on-done!
+                  (:ok doc)
+                    do
+                      match doc
+                        (:object m)
+                          let
+                              rev $ match (.get m |revision)
+                                (:some rv)
+                                  match rv
+                                    (:string s) s
+                                    _ |-
+                                (:none) |-
+                              env-label $ match (.get m |env)
+                                (:some ev)
+                                  match ev
+                                    (:string s) s
+                                    _ |-
+                                (:none) |-
+                              items $ match (.get m |notes)
+                                (:some nv)
+                                  match nv
+                                    (:array arr)
+                                      parse-notes-list arr 0 (.len arr) ([])
+                                    _ $ []
+                                (:none) ([])
+                            reset! *store $ -> @*store (assoc :notes items)
+                              assoc :status $ str "|Active " rev "| (" env-label "|) · "
+                                str $ .len items
+                                , "| note(s)"
+                        _ &unit
+                      on-done!
         'main! $ %{} 'CodeEntry $ :code
           quote $ defn main! ()
             fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
             render-app!
-            fetch-notes! render-app!
+            check-session! render-app!
         'mount-target $ %{} 'CodeEntry $ :code
           quote $ defn mount-target ()
             fn-type $ Fn (-> DomElement) (:features :js-ffi)
@@ -394,6 +537,27 @@
                 js-nullish->option $ dom-ev :target
                 (:none) |
                 (:some target) (target :value)
+        'read-json-str $ %{} 'CodeEntry $ :code
+          quote $ defn read-json-str (doc key)
+            fn-type $ Fn JsonValue String $ -> String
+            match doc
+              (:object m)
+                match (.get m key)
+                  (:some v)
+                    match v
+                      (:string s) s
+                      _ |
+                  (:none) |
+              _ |
+        'read-user-field $ %{} 'CodeEntry $ :code
+          quote $ defn read-user-field (doc key)
+            fn-type $ Fn JsonValue String $ -> String
+            match doc
+              (:object m)
+                match (.get m |user)
+                  (:some u) (read-json-str u key)
+                  (:none) |
+              _ |
         'reload! $ %{} 'CodeEntry $ :code
           quote $ defn reload! ()
             fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
@@ -407,6 +571,8 @@
                 fn-type $ Fn UiOp (-> Unit) (:features :io :js-ffi :state)
                 match op
                   (:create-note) (submit-create-note! render-app!)
+                  (:submit-auth) (submit-auth! render-app!)
+                  (:logout) (submit-logout! render-app!)
                   _ $ let
                       cur @*store
                       next $ match op
@@ -414,11 +580,74 @@
                         (:set-tag g) (assoc cur :draft-tag g)
                         (:set-notes xs) (assoc cur :notes xs)
                         (:set-status st) (assoc cur :status st)
+                        (:set-auth-username s) (assoc cur :auth-username s)
+                        (:set-auth-email s) (assoc cur :auth-email s)
+                        (:set-auth-password s) (assoc cur :auth-password s)
+                        (:toggle-auth-mode)
+                          -> cur
+                            assoc :auth-mode $ if
+                              = (:auth-mode cur) |login
+                              , |register |login
+                            assoc :auth-error |
                         (:create-note) cur
+                        (:submit-auth) cur
+                        (:logout) cur
                         (:noop) cur
                     reset! *store next
                     render-app!
           :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
+        'submit-auth! $ %{} 'CodeEntry $ :code
+          quote $ defn submit-auth! (on-done!)
+            fn-type $ Fn
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            let
+                st @*store
+                mode $ :auth-mode st
+                uname $ .trim $ :auth-username st
+                email $ .trim $ :auth-email st
+                pass $ :auth-password st
+                endpoint $ if (= mode |register) |/_cercis/auth/register |/_cercis/auth/login
+              if (.empty? uname)
+                do
+                  reset! *store $ assoc @*store :auth-error "|请输入用户名"
+                  on-done!
+                if
+                  < (.len pass) 8
+                  do
+                    reset! *store $ assoc @*store :auth-error "|密码至少需要 8 位"
+                    on-done!
+                  let
+                      payload $ if (= mode |register)
+                        JsonValue :object $ {}
+                          |username $ JsonValue :string uname
+                          |email $ JsonValue :string email
+                          |password $ JsonValue :string pass
+                        JsonValue :object $ {}
+                          |username $ JsonValue :string uname
+                          |password $ JsonValue :string pass
+                    reset! *store $ assoc @*store :auth-error |
+                    on-done!
+                    ajax/post-json! endpoint payload $ fn (res)
+                      fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                      match res
+                        (:err err)
+                          do
+                            reset! *store $ assoc @*store :auth-error $ :message err
+                            on-done!
+                        (:ok doc)
+                          let
+                              tok $ read-json-str doc |token
+                              u $ read-user-field doc |username
+                              role $ read-user-field doc |role
+                            if (.empty? tok)
+                              do
+                                reset! *store $ assoc @*store :auth-error "|服务端未返回有效 Token"
+                                on-done!
+                              do (browser/storage-set! |cercis_app_token tok)
+                                reset! *store $ -> @*store (assoc :auth-token tok) (assoc :auth-user u) (assoc :auth-role role) (assoc :auth-password |) (assoc :auth-checking false) (assoc :auth-error |)
+                                fetch-notes! on-done!
         'submit-create-note! $ %{} 'CodeEntry $ :code
           quote $ defn submit-create-note! (on-refresh!)
             fn-type $ Fn
@@ -427,22 +656,39 @@
               :features :io :js-ffi :state
             let
                 st @*store
+                tok $ :auth-token st
                 title $ .trim $ :draft-title st
                 tag $ .trim $ :draft-tag st
               if (.empty? title) &unit $ let
                   payload $ JsonValue :object $ {}
                     |title $ JsonValue :string title
                     |tag $ JsonValue :string $ if (.empty? tag) |general tag
-                ajax/post-json! |/api/notes payload $ fn (res)
-                  match res
-                    (:err err)
-                      do
-                        reset! *store $ assoc @*store :status $ str "|Save failed: " (:message err)
-                        on-refresh!
-                    (:ok _doc)
-                      do
-                        reset! *store $ assoc @*store :draft-title |
-                        fetch-notes! on-refresh!
+                ajax/request-json! (shared/HttpMethod :post) |/api/notes (auth-headers tok) (Some payload)
+                  fn (res)
+                    fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                    match res
+                      (:err err)
+                        if
+                          = (:status err) 401
+                          clear-auth! "|登录已过期，请重新登录" on-refresh!
+                          do
+                            reset! *store $ assoc @*store :status $ str "|Save failed: " (:message err)
+                            on-refresh!
+                      (:ok _doc)
+                        do
+                          reset! *store $ assoc @*store :draft-title |
+                          fetch-notes! on-refresh!
+        'submit-logout! $ %{} 'CodeEntry $ :code
+          quote $ defn submit-logout! (on-done!)
+            fn-type $ Fn
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            let
+                tok $ :auth-token @*store
+              ajax/request-json! (shared/HttpMethod :post) |/_cercis/auth/logout (auth-headers tok) None $ fn (_res)
+                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                clear-auth! | on-done!
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.web $ :require
           app.schema :refer $ NoteItem NoteStore UiOp initial-store json->note
@@ -451,3 +697,5 @@
           respo.dom :refer $ DomElement
           respo.ffi.browser :refer $ query-selector
           respo.schema :refer $ Component Element RespoEvent
+          js-ffi.browser :as browser
+          js-ffi.shared :as shared

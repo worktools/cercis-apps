@@ -15,5 +15,9 @@
     :health-path |/api/health
     :expect-status 200
     :scenarios-dir |tests
+  :auth $ {}
+    :mode |cercis-users
+    :allow-signup true
+    :protect-api |required
   :runtime $ {}
     :allowed-egress-origins $ []
