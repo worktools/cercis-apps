@@ -1,3 +1,17 @@
+# 平台全局对象存储与 CDN 配置（所有发布应用共享此桶与 /cercis/ 路径前缀）
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cercis-global-config
+  namespace: cercis-apps
+data:
+  CERCIS_COS_BUCKET: "tiye-cn-1306748783"
+  CERCIS_COS_REGION: "ap-shanghai"
+  CERCIS_COS_PREFIX: "cercis/"
+  CERCIS_COS_SUBACCOUNT: "100057088201(cercis)"
+  # 全局 CDN 域名（例如 https://cos-sh.tiye.me）；留空时回退至 COS 源站域名
+  CERCIS_COS_CDN_BASE_URL: ""
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -80,8 +94,6 @@ spec:
             - https
             - --data-dir
             - /data/cercis/platform
-            - --config-file
-            - /etc/cercis/config.cirru
             - --web-dist
             - /opt/cercis/web/dist
             - --unionid-url
@@ -91,8 +103,13 @@ spec:
             - --unionid-tokens-file
             - /data/cercis/boot-tokens.txt
           envFrom:
+            - configMapRef:
+                name: cercis-global-config
             - secretRef:
                 name: cercis-secrets
+            - secretRef:
+                name: cercis-cos-secrets
+                optional: true
           ports:
             - name: http
               containerPort: 7900
@@ -118,19 +135,11 @@ spec:
           volumeMounts:
             - name: cercis-data
               mountPath: /data/cercis
-            - name: cercis-config
-              mountPath: /etc/cercis
-              readOnly: true
       volumes:
         - name: cercis-data
           hostPath:
             path: /data/cercis
             type: DirectoryOrCreate
-        - name: cercis-config
-          secret:
-            secretName: cercis-config
-            defaultMode: 256
-            optional: true
 ---
 apiVersion: v1
 kind: Service

@@ -117,39 +117,45 @@ sudo systemctl enable --now unionid-hub cercis-apps
 
 4. 加载 `deploy/caddy/Caddyfile`（或等价 Nginx 配置），将 `cercis.topix.im`、`apps.topix.im` 与 `*.apps.topix.im` 反向代理至 `127.0.0.1:7900`（透传 `Host` 头），`cercis-apps.service` 通过 `--console-hosts cercis.topix.im,apps.topix.im` 同时识别两个控制台域名。
 
-## 4. 腾讯云 COS（`/cercis/`）前端资源 CDN 加速配置（本地声明式提交至 k3s）
+## 4. 腾讯云 COS（`/cercis/`）全局前端资源 CDN 加速配置（K3s `ConfigMap` + `Secret`）
 
-推荐与集群其余密钥保持一致：**在本地维护 Git 忽略的 `cercis-config.cirru`（权限 `0600`），通过 `kubectl` 作为 K3s `Secret`（`cercis-config`）提交到集群**，不直接上服务器手改文件。
+对象存储与 CDN 是**整个 Cercis 平台全局共享**的（所有发布应用统一存放在同一个桶的 `/cercis/apps/<slug>/...` 下，单个应用无需配置任何 CDN 参数）：
 
-1. 在本地编写 `cercis-config.cirru`（例如 `~/services-ja/secrets/cercis-config.cirru`）：
+1. **非敏感全局参数直接在 K3s YAML 的 `ConfigMap`（`deploy/k3s/cercis-apps.yaml` 顶部 `cercis-global-config`）中声明**：
 
-```cirru
-{}
-  :cos $ {}
-    :bucket |tiye-cn-1306748783
-    :region |ap-shanghai
-    :prefix |cercis/
-    :subaccount "|100057088201(cercis)"
-    :cdn-base-url |https://cos-sh.tiye.me
-    :secret-id |<填入子账号 SecretId>
-    :secret-key |<填入子账号 SecretKey>
-    :presign-ttl-secs 900
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cercis-global-config
+  namespace: cercis-apps
+data:
+  CERCIS_COS_BUCKET: "tiye-cn-1306748783"
+  CERCIS_COS_REGION: "ap-shanghai"
+  CERCIS_COS_PREFIX: "cercis/"
+  CERCIS_COS_SUBACCOUNT: "100057088201(cercis)"
+  CERCIS_COS_CDN_BASE_URL: "https://cos-sh.tiye.me"
 ```
 
-2. 从本地同步到 k3s `cercis-apps` 命名空间（`StatefulSet/cercis-apps` 已通过 `--config-file /etc/cercis/config.cirru` 只读挂载 `Secret/cercis-config`）：
+2. **仅将子账号密钥保存在本地 Git 忽略的 `.env` 文件（如 `~/services-ja/secrets/cercis-cos.env`）并提交为 K3s `Secret`**：
+
+```dotenv
+CERCIS_COS_SECRET_ID=<填入子账号 SecretId>
+CERCIS_COS_SECRET_KEY=<填入子账号 SecretKey>
+```
 
 ```bash
-# 若使用 ~/services-ja 声明式运维目录，直接执行：
+# 在 ~/services-ja 声明式运维目录直接执行：
 cd ~/services-ja && ./ctl sync-cercis
 
-# 或直接使用 kubectl 提交本地配置文件：
-kubectl -n cercis-apps create secret generic cercis-config \
-  --from-file=config.cirru=./cercis-config.cirru \
-  --dry-run=client -o yaml | kubectl apply -f -
+# 或直接通过 kubectl 提交：
+kubectl -n cercis-apps create secret generic cercis-cos-secrets \
+  --from-env-file=./cercis-cos.env --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f deploy/k3s/cercis-apps.yaml
 kubectl -n cercis-apps rollout restart statefulset/cercis-apps
 ```
 
-3. 同步完成后，在本地运行 `cercis cdn status` 即可确认 `ready: true` 与 `config_file: /etc/cercis/config.cirru`。
+3. 同步完成后，本地运行 `cercis cdn status` 即可确认 `ready: true`。
 
 ## 5. 定时备份（每小时运行，按天保留最近 3 份）
 
