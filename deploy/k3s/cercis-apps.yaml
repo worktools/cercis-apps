@@ -80,6 +80,8 @@ spec:
             - https
             - --data-dir
             - /data/cercis/platform
+            - --config-file
+            - /etc/cercis/config.cirru
             - --web-dist
             - /opt/cercis/web/dist
             - --unionid-url
@@ -116,11 +118,19 @@ spec:
           volumeMounts:
             - name: cercis-data
               mountPath: /data/cercis
+            - name: cercis-config
+              mountPath: /etc/cercis
+              readOnly: true
       volumes:
         - name: cercis-data
           hostPath:
             path: /data/cercis
             type: DirectoryOrCreate
+        - name: cercis-config
+          secret:
+            secretName: cercis-config
+            defaultMode: 256
+            optional: true
 ---
 apiVersion: v1
 kind: Service
