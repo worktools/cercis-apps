@@ -1,0 +1,165 @@
+# 应用接入与 CLI 开发指南
+
+本文面向应用开发者与本地 AI Agent，说明如何使用 `cercis` CLI、项目清单 `cercis.cirru`、增量数据库迁移与 `tests/*.cirru` 行为回归，将前后端全栈应用部署到 Cercis Apps（以 `https://cercis.topix.im` 为例）。
+
+- Raw Markdown 地址：`https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/APP_ONBOARDING.md`
+- 应用级独立鉴权文档：`https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/APP_AUTH.md`
+
+## 1. 安装 CLI 与浏览器授权登录
+
+```bash
+# 从源码安装 cercis CLI
+cargo install --git https://github.com/worktools/cercis-apps.git cercis-cli
+
+# 触发浏览器网页确认授权（凭证保存在 ~/.config/cercis/credentials.json，权限 0600）
+cercis login --server-url https://cercis.topix.im
+
+# 验证当前登录身份（支持 --format json 供 AI Agent 解析）
+cercis whoami
+cercis whoami --format json
+```
+
+多环境可使用 `--profile <name>` 隔离凭证，避免依赖全局环境变量污染。
+
+## 2. 域名与环境规则
+
+假设平台基域为 `apps.topix.im`，控制台域名为 `cercis.topix.im` 与 `apps.topix.im`：
+
+| 用途 | 域名格式 | 绑定的数据库 |
+| --- | --- | --- |
+| 管理控制台与控制面 API | `https://cercis.topix.im` / `https://apps.topix.im` | 平台元数据 `platform_meta.redb` |
+| 应用正式主版本（Production） | `https://<slug>.apps.topix.im` | 应用持久主库 `app_<slug>_prod` |
+| 隔离 CoW 预览分支（Preview） | `https://rev<seq>--<slug>.apps.topix.im` | 从主库毫秒级 `reflink` 分叉的 `app_<slug>_r<seq>` |
+
+> 预览前缀固定为 `rev<seq>--<slug>`，保证双连字符 `--` 位于第 5 位及之后，符合 IDNA2008（RFC 5891）标签规则，可自动签发 Let's Encrypt HTTPS 证书。
+
+## 3. 项目清单：`cercis.cirru`（优先）与 `cercis.toml`（兜底）
+
+在项目根目录运行 `cercis init` 默认生成 `cercis.cirru`（如需 TOML 可传 `--manifest-format toml`）。若目录中同时存在两者，CLI 会报错提示仅保留一份。
+
+```cirru
+{}
+  :app $ {}
+    :slug |notes
+    :name "|Calcit Full-Stack Notes"
+    :api-prefix |/api/
+  :build $ {}
+    :frontend-cmd "|calcit calcit.cirru --entry web js && npx vite build"
+    :frontend-dir |dist
+    :wasm-cmd "|calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
+    :wasm-file |build/program.wasm
+    :migrations-dir |migrations
+  :test $ {}
+    :local-cmd "|calcit calcit.cirru --check-only"
+    :health-path |/api/health
+    :expect-status 200
+    :scenarios-dir |tests
+  :auth $ {}
+    :mode |cercis-users
+    :allow-signup true
+    :protect-api |required
+  :runtime $ {}
+    :allowed-egress-origins $ []
+```
+
+## 4. 全栈部署、验证与上线闭环
+
+```bash
+# 1. 部署为隔离 CoW 预览分支（默认不直接切线上；首次部署可加 --create-if-missing）
+cercis deploy --dir . --create-if-missing --summary "Add user notes filter"
+
+# 2. 在隔离 CoW 预览分支上执行健康检查 + 全部 tests/*.cirru 行为回归，通过后自动标记 verified
+cercis verify notes --revision 4 --dir .
+
+# 3. 确认无误后原子提升为主版本（自动对主库做迁移前 CoW 备份并增量应用新迁移）
+cercis promote notes 4
+
+# 4. 如有异常，一键回滚到上一个主版本（保留线上业务数据）
+cercis rollback notes
+```
+
+可选严格门禁：创建应用时传入 `--require-verified`（或通过 `PATCH /api/v1/apps/{slug}` 开启）后，未通过 `cercis verify` 的预览版本会被服务端拒绝 `promote`（返回 `409 Conflict`）。
+
+## 5. 增量数据库迁移与破坏性变更拦截
+
+1. 将有序 UnionID DDL 脚本放在 `migrations/` 下，按编号命名（如 `001_init.unid`、`002_add_archive.unid`）。
+2. 每个数据库内维护 `_cercis_migrations (name, sha256, applied_at_ms)` 账本：
+   - 已执行且 SHA-256 一致的脚本自动幂等跳过；
+   - 严禁修改已上线历史脚本（校验和不匹配直接返回 `409 Conflict`），应新增编号脚本。
+3. **破坏性操作静态拦截**：`drop table`、`drop type`、`truncate` 以及无 `filter`/`where` 条件的 `delete` 默认在部署前直接拦截；确需执行时必须显式传入 `--allow-destructive`。
+4. **CoW 迁移前后表/行数对比（`migration_diff`）**：预览分叉执行迁移前后自动比对用户表清单与行数；若出现表消失或存量行数减少，`promote` 默认拦截，需显式 `--allow-destructive` 确认。
+
+## 6. 行为沉淀与 CoW 回归测试（`tests/*.cirru`）
+
+在 `tests/` 目录下按编号沉淀关键业务行为（如 `tests/01-notes-crud.cirru`）。每次 `cercis verify <slug> --revision <seq>` 都会在**自带真实存量数据的 CoW 预览库**上按序重放，不污染生产：
+
+```cirru
+{}
+  :name "|notes auth gate, CRUD & legacy data compatibility"
+  :steps $ []
+    {} (:name "|anonymous /api/notes is blocked with 401")
+      :method |GET
+      :path |/api/notes
+      :expect-status 401
+    {} (:name "|register isolated test user via /_cercis/auth/register")
+      :method |POST
+      :path |/_cercis/auth/register
+      :body $ {} (:username |cercis_verify_user) (:email |verify@example.com) (:password |verify-pass-1234)
+      :expect-status 201
+      :expect-json $ {} (:ok true)
+      :capture $ {} (:token |token)
+    {} (:name "|existing prod notes remain readable with Bearer token")
+      :method |GET
+      :path |/api/notes
+      :headers $ {} (:Authorization "|Bearer {{token}}")
+      :expect-status 200
+      :expect-json $ {} (:ok true)
+      :capture $ {} (:initial-count |notes.length)
+    {} (:name "|create a regression note on isolated CoW branch")
+      :method |POST
+      :path |/api/notes
+      :headers $ {} (:Authorization "|Bearer {{token}}")
+      :body $ {} (:title "|regression-probe") (:tag |test)
+      :expect-status 201
+      :expect-json $ {} (:ok true)
+        :note $ {} (:title "|regression-probe") (:tag |test)
+    {} (:name "|note count incremented without losing legacy rows")
+      :method |GET
+      :path |/api/notes
+      :headers $ {} (:Authorization "|Bearer {{token}}")
+      :expect-status 200
+      :assert-expr "|notes.length == initial-count + 1"
+```
+
+支持的字段与断言：
+- `:method`：`GET` / `POST` / `PUT` / `PATCH` / `DELETE`（默认 `GET`）
+- `:path` / `:headers` / `:body`：支持 `{{var}}` 插值引用前序 `:capture` 变量
+- `:expect-status`：期望 HTTP 状态码（默认 `200`）
+- `:expect-json`：局部递归匹配，响应包含额外字段不影响断言
+- `:capture`：点路径提取（支持数组下标如 `notes.0.title` 与 `.length`）
+- `:assert-expr`：支持 `==`、`!=`、`>=`、`>`、`<=`、`<` 及整数 `+` / `-` 运算
+- **生产防误写守卫**：不带 `--revision` 对线上主版本执行含写操作（`POST`/`PUT`/`PATCH`/`DELETE`）的用例时，CLI 默认拒绝执行，防止误写生产数据。
+
+## 7. 环境变量、出站白名单与运行日志
+
+```bash
+# 设置加密环境变量与允许 WASI 后端访问的外部域名白名单
+cercis env set notes OPENAI_API_KEY=sk-... --allow-egress https://api.openai.com
+
+# 查看某应用（或指定预览分支）最近的 WASI HTTP 请求与 stderr 日志
+cercis logs notes --revision 4 --limit 30
+
+# 查看/固定/清理预览版本
+cercis rev list notes
+cercis rev pin notes 4
+cercis rev delete notes 3
+```
+
+WASI 后端运行时自动注入以下只读环境变量：
+- `UNIONID_URL`、`UNIONID_TOKEN`（自动指向当前主库或当前 CoW 预览库）
+- `CERCIS_APP_SLUG`、`CERCIS_REVISION`、`CERCIS_ENV`（`production` 或 `preview`）
+
+## 限制
+
+- WASI 后端组件需符合标准 `wasi:http/proxy@0.2.x`，且默认仅允许出站访问内置 `unionid` 与 `--allow-egress` 显式声明的源站。
+- 单次部署请求体（前端 `tar.gz` + WASI `.wasm`）上限为 32 MiB，预览分支默认 TTL 为 72 小时（可用 `--ttl-hours 0` 或 `cercis rev pin` 保留）。

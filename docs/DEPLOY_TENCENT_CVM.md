@@ -38,7 +38,61 @@ sudo -E bash deploy/scripts/acme-dnspod.sh apps.topix.im /etc/cercis/tls cercis.
 
 所有主版本域名（`https://<app>.apps.topix.im`）与预览分支域名（`https://r<seq>--<app>.apps.topix.im`）均归属同一层 `*.apps.topix.im`，后续新增任意数量应用与预览快照均无需再调用 DNSPod API。
 
-## 3. 启动 `unionid` 多库服务与 `cercis-apps`
+## 3. 启动方式（k3s 容器部署或 systemd）
+
+### 方式 A：k3s + GHCR 镜像（推荐，适合与现有服务隔离共存）
+
+GitHub Actions（`.github/workflows/docker.yml`）自动构建并发布 `ghcr.io/worktools/cercis-apps:latest`（内含 `cercis-server`、`unionid v0.16.0` 与 Respo Web 控制台，不含任何密钥）：
+
+```bash
+# 1. 创建隔离命名空间与随机密钥
+kubectl apply -f deploy/k3s/namespace.yaml
+kubectl -n cercis-apps create secret generic cercis-secrets \
+  --from-literal=CERCIS_MASTER_KEY="$(openssl rand -hex 32)" \
+  --from-literal=CERCIS_UNIONID_ADMIN_TOKEN="$(openssl rand -hex 32)" \
+  --from-literal=CERCIS_UNIONID_SEED_TOKEN="$(openssl rand -hex 24)"
+
+# 2. 部署 StatefulSet（含 initContainer 自动同步 boot-tokens.txt）与 NodePort 30090
+kubectl apply -f deploy/k3s/cercis-apps.yaml
+kubectl -n cercis-apps rollout status statefulset/cercis-apps
+```
+
+宿主机 Caddy 配置按需 HTTPS（无需在服务器存放 DNSPod API Token，通过 `/api/v1/tls-ask` 仅放行已存在的应用与预览域名）：
+
+```caddyfile
+# /etc/caddy/Caddyfile 顶部全局块
+{
+	on_demand_tls {
+		ask http://127.0.0.1:30090/api/v1/tls-ask
+	}
+}
+
+# /etc/caddy/conf.d/cercis-apps.caddy
+cercis.topix.im, apps.topix.im {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:30090 {
+		header_up Host {host}
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	@cercis_apps host *.apps.topix.im
+	handle @cercis_apps {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:30090 {
+			header_up Host {host}
+		}
+	}
+	handle {
+		abort
+	}
+}
+```
+
+### 方式 B：systemd 直接运行
 
 1. 配置 `/etc/cercis/cercis.env`：
 
@@ -73,4 +127,4 @@ sudo systemctl enable --now unionid-hub cercis-apps
 
 ## 限制
 
-- `*.apps.<domain>` 泛域名证书仅覆盖单层子域标签，预览版本必须使用双连字符格式 `r<seq>--<slug>.apps.<domain>`，应用 `slug` 不可包含连续双连字符 `--`。
+- `*.apps.<domain>` 单层泛域名路由要求预览版本使用 `rev<seq>--<slug>.apps.<domain>`（保证 `--` 不落在 IDNA2008 保留的第 3–4 位），应用 `slug` 不可包含连续双连字符 `--`。
