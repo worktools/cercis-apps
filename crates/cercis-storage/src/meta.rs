@@ -46,6 +46,7 @@ pub struct NewAppInput<'a> {
     pub prod_db_token_enc: String,
     pub api_prefix: String,
     pub require_approval: bool,
+    pub require_verified: bool,
 }
 
 impl PlatformMetaStore {
@@ -467,6 +468,7 @@ impl PlatformMetaStore {
             prod_db_token_enc,
             api_prefix,
             require_approval,
+            require_verified,
         } = input;
         cercis_core::validate_app_slug(slug)?;
         let txn = self.db.begin_write().map_err(map_txn_err)?;
@@ -504,6 +506,7 @@ impl PlatformMetaStore {
             allowed_egress_origins: Vec::new(),
             env_vars_enc: BTreeMap::new(),
             require_approval,
+            require_verified,
             created_at_ms: now,
             updated_at_ms: now,
         };

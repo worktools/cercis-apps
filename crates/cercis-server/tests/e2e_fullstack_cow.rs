@@ -209,6 +209,7 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
 
     let state = ServerState::new(ServerConfig {
         base_domain: "apps.test.local".into(),
+        console_hosts: vec!["cercis.test.local".into(), "apps.test.local".into()],
         public_scheme: "http".into(),
         public_port: Some(port),
         data_dir: tmp.path().join("cercis-data"),
@@ -400,6 +401,22 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     let who = run_cli(&["whoami"]);
     assert_eq!(who["me"]["user"]["username"], "alice");
 
+    // Verify dual console host routing: both `cercis.test.local` and `apps.test.local` hit Control Plane.
+    let console_health: serde_json::Value = http
+        .get(format!("{server_url}/api/v1/health"))
+        .header("x-cercis-host", "cercis.test.local")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(console_health["ok"], true);
+    assert_eq!(
+        console_health["console_hosts"],
+        serde_json::json!(["cercis.test.local", "apps.test.local"])
+    );
+
     // Prepare v1 & v2 frontend directories.
     let fe_v1 = tmp.path().join("fe-v1");
     std::fs::create_dir_all(&fe_v1).unwrap();
@@ -471,6 +488,54 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     assert_eq!(rb["revision"]["seq"], 1);
     let ver_after_rb = run_cli(&["verify", "portal", "--path", "/"]);
     assert_eq!(ver_after_rb["served_revision"], "r1");
+
+    // Test `require_verified` Promote gate:
+    // 1. Create an app with `--require-verified`, deploy r1 (unverified)
+    let _ = run_cli(&["app", "create", "gated", "--require-verified"]);
+    let _ = run_cli(&[
+        "deploy",
+        "--slug",
+        "gated",
+        "--frontend-dir",
+        fe_v1.to_str().unwrap(),
+        "--summary",
+        "gated v1",
+    ]);
+    // 2. Promote BEFORE verify must fail with HTTP 409 Conflict!
+    let unverified_promote = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--profile",
+            "e2e",
+            "--format",
+            "json",
+            "promote",
+            "gated",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !unverified_promote.status.success(),
+        "promoting unverified revision on require_verified app should fail"
+    );
+    // 3. Run `cercis verify gated --revision 1 --path / --smoke-cmd 'test "$CERCIS_APP_SLUG" = "gated"'`
+    let ver_gated = run_cli(&[
+        "verify",
+        "gated",
+        "--revision",
+        "1",
+        "--path",
+        "/",
+        "--smoke-cmd",
+        "test \"$CERCIS_APP_SLUG\" = \"gated\" && test \"$CERCIS_REVISION\" = \"1\"",
+    ]);
+    assert_eq!(ver_gated["smoke_ran"], true);
+    assert_eq!(ver_gated["verified_recorded"], true);
+    // 4. Promote AFTER verify now succeeds!
+    let prom_gated = run_cli(&["promote", "gated", "1"]);
+    assert_eq!(prom_gated["promoted"], true);
 
     let _ = state_ref.run_gc_pass().await.unwrap();
 }
@@ -564,6 +629,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
 
     let state = ServerState::new(ServerConfig {
         base_domain: "apps.topix.test".into(),
+        console_hosts: vec!["cercis.topix.test".into(), "apps.topix.test".into()],
         public_scheme: "http".into(),
         public_port: Some(cercis_port),
         data_dir: tmp.path().join("cercis-data"),
@@ -669,7 +735,22 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     assert_eq!(prod_post["ok"], true, "prod_post: {prod_post}");
     assert_eq!(prod_post["note"]["title"], "Prod Note 1");
 
-    // 4. Deploy r2 as a CoW Preview Revision (WITHOUT migration, inheriting `Prod Note 1` via APFS/XFS reflink!).
+    // 4. Deploy r2 as a CoW Preview Revision with ordered migrations directory:
+    //    `001_init.unid` (already applied on prod_db -> MUST be skipped idempotently!)
+    //    + `002_add_archive.unid` (new table -> MUST be applied cleanly on CoW fork and later on Promote!).
+    let r2_migs_dir = tmp.path().join("r2-migrations");
+    std::fs::create_dir_all(&r2_migs_dir).unwrap();
+    std::fs::copy(
+        example_dir.join("migrations/001_init.unid"),
+        r2_migs_dir.join("001_init.unid"),
+    )
+    .unwrap();
+    std::fs::write(
+        r2_migs_dir.join("002_add_archive.unid"),
+        "type ArchiveNote =\n  id int\n  title text\n\ntable archive_notes ArchiveNote\n  key id\n",
+    )
+    .unwrap();
+
     let deploy_r2 = Command::new(&cli_bin)
         .args([
             "--credentials-file",
@@ -683,13 +764,30 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
             example_dir.join("dist").to_str().unwrap(),
             "--wasm-file",
             wasm_path.to_str().unwrap(),
+            "--migrations-dir",
+            r2_migs_dir.to_str().unwrap(),
             "--skip-build",
+            "--skip-test",
             "--summary",
-            "r2 isolated CoW preview",
+            "r2 isolated CoW preview with incremental 002 migration",
         ])
         .output()
         .unwrap();
-    assert!(deploy_r2.status.success());
+    assert!(
+        deploy_r2.status.success(),
+        "deploy r2 failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&deploy_r2.stdout),
+        String::from_utf8_lossy(&deploy_r2.stderr)
+    );
+    let dep2_json: serde_json::Value = serde_json::from_slice(&deploy_r2.stdout).unwrap();
+    assert_eq!(
+        dep2_json["migrations_skipped"],
+        serde_json::json!(["001_init.unid"])
+    );
+    assert_eq!(
+        dep2_json["migrations_applied"],
+        serde_json::json!(["002_add_archive.unid"])
+    );
 
     // 5. Preview `r2--notes.apps.topix.test` ALREADY sees `Prod Note 1` via CoW fork,
     //    and inserting `Preview Dirty Note` into `r2--notes` does NOT pollute production `notes`!
@@ -734,7 +832,8 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         1
     );
 
-    // 6. Promote r2 -> production now runs `r2` AND preserves clean production data (`1` note, NOT polluted by preview)!
+    // 6. Promote r2 -> production now runs `r2`, skips `001_init.unid`, applies ONLY `002_add_archive.unid`,
+    //    AND preserves clean production data (`1` note, NOT polluted by preview)!
     let prom_r2 = Command::new(&cli_bin)
         .args([
             "--credentials-file",
@@ -747,7 +846,21 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         ])
         .output()
         .unwrap();
-    assert!(prom_r2.status.success());
+    assert!(
+        prom_r2.status.success(),
+        "promote r2 failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&prom_r2.stdout),
+        String::from_utf8_lossy(&prom_r2.stderr)
+    );
+    let prom2_json: serde_json::Value = serde_json::from_slice(&prom_r2.stdout).unwrap();
+    assert_eq!(
+        prom2_json["migrations_skipped"],
+        serde_json::json!(["001_init.unid"])
+    );
+    assert_eq!(
+        prom2_json["migrations_applied"],
+        serde_json::json!(["002_add_archive.unid"])
+    );
 
     let prod_list_after_promote: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))

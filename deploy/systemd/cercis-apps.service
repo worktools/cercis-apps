@@ -9,6 +9,8 @@ EnvironmentFile=/etc/cercis/cercis.env
 ExecStart=/usr/local/bin/cercis-server \
   --listen 127.0.0.1:7900 \
   --base-domain apps.topix.im \
+  --console-hosts cercis.topix.im,apps.topix.im \
+  --public-scheme https \
   --data-dir /data/cercis \
   --unionid-url http://127.0.0.1:7879 \
   --unionid-admin-token-env CERCIS_UNIONID_ADMIN_TOKEN \

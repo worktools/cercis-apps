@@ -18,6 +18,9 @@ struct Args {
     /// Control-plane base domain (e.g. apps.topix.im). Apps resolve at <slug>.<base-domain> and r<seq>--<slug>.<base-domain>.
     #[arg(long, default_value = "apps.localhost")]
     base_domain: String,
+    /// Additional control-plane console domains (comma-separated, e.g. cercis.topix.im,apps.topix.im).
+    #[arg(long, value_delimiter = ',')]
+    console_hosts: Vec<String>,
     #[arg(long, default_value = "http")]
     public_scheme: String,
     #[arg(long)]
@@ -71,8 +74,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .public_port
         .or_else(|| parse_port_from_listen(&local_addr.to_string()));
 
+    let mut console_hosts = args.console_hosts;
+    if console_hosts.is_empty() {
+        console_hosts.push(args.base_domain.clone());
+    }
+
     let state = ServerState::new(ServerConfig {
         base_domain: args.base_domain.clone(),
+        console_hosts,
         public_scheme: args.public_scheme,
         public_port,
         data_dir: args.data_dir,

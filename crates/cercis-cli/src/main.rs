@@ -10,7 +10,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
-use cercis_core::{AppMemberRole, CercisManifest};
+use cercis_core::{AppMemberRole, CercisManifest, MigrationScript};
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -130,6 +130,8 @@ enum Commands {
         #[arg(long)]
         wasm_file: Option<PathBuf>,
         #[arg(long)]
+        migrations_dir: Option<PathBuf>,
+        #[arg(long)]
         migration_file: Option<PathBuf>,
         #[arg(long, default_value = "")]
         summary: String,
@@ -142,6 +144,9 @@ enum Commands {
         /// Skip running `[build]` commands from cercis.toml.
         #[arg(long)]
         skip_build: bool,
+        /// Skip running `[test].local_cmd` from cercis.toml before deploying.
+        #[arg(long)]
+        skip_test: bool,
         /// Preview TTL in hours before automatic CoW branch GC (0 = no expiry).
         #[arg(long, default_value_t = 72)]
         ttl_hours: u64,
@@ -157,19 +162,28 @@ enum Commands {
         revision: u64,
         #[arg(long, default_value = "")]
         comment: String,
+        /// Bypass `require_verified` gate on the target application.
+        #[arg(long)]
+        skip_verify: bool,
     },
     /// Roll back an application to its previous archived production revision.
     Rollback { slug: String },
     /// Smoke-verify a live production app or a specific CoW preview revision and inspect runtime logs.
     Verify {
         slug: String,
+        /// Project directory containing optional `cercis.toml` `[test]` defaults.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
         /// Verify a specific preview revision (`r<seq>--<slug>`) instead of active production.
         #[arg(long)]
         revision: Option<u64>,
-        #[arg(long, default_value = "/")]
-        path: String,
-        #[arg(long, default_value_t = 200)]
-        expect_status: u16,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        expect_status: Option<u16>,
+        /// Optional local smoke-test command run against `CERCIS_TARGET_URL` & `CERCIS_VIRTUAL_HOST`.
+        #[arg(long)]
+        smoke_cmd: Option<String>,
     },
     /// Fetch recent WASI HTTP request and stderr/trap logs for an application.
     Logs {
@@ -197,6 +211,8 @@ enum AppCommand {
         api_prefix: String,
         #[arg(long)]
         require_approval: bool,
+        #[arg(long)]
+        require_verified: bool,
     },
     Info {
         slug: String,
@@ -712,7 +728,12 @@ frontend_cmd = "calcit calcit.cirru --entry web js && npx vite build"
 frontend_dir = "dist"
 wasm_cmd = "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
 wasm_file = "build/program.wasm"
-migration_file = "migrations/001_init.unid"
+migrations_dir = "migrations"
+
+[test]
+local_cmd = "calcit calcit.cirru test"
+health_path = "/api/health"
+expect_status = 200
 
 [runtime]
 allowed_egress_origins = []
@@ -761,6 +782,7 @@ allowed_egress_origins = []
                     name,
                     api_prefix,
                     require_approval,
+                    require_verified,
                 } => {
                     let res = auth
                         .api_json(
@@ -771,6 +793,7 @@ allowed_egress_origins = []
                                 "name": name,
                                 "api_prefix": api_prefix,
                                 "require_approval": require_approval,
+                                "require_verified": require_verified,
                             })),
                         )
                         .await?;
@@ -901,11 +924,13 @@ allowed_egress_origins = []
             slug,
             frontend_dir,
             wasm_file,
+            migrations_dir,
             migration_file,
             summary,
             promote,
             create_if_missing,
             skip_build,
+            skip_test,
             ttl_hours,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
@@ -923,12 +948,19 @@ allowed_egress_origins = []
                 .or_else(|| manifest.as_ref().map(|m| m.app.slug.clone()))
                 .ok_or("missing app slug: pass --slug <slug> or add cercis.toml")?;
 
+            if !*skip_test
+                && let Some(m) = &manifest
+                && let Some(cmd) = &m.test.local_cmd
+            {
+                run_local_shell_cmd(dir, "test", cmd, &[], format == OutputFormat::Json)?;
+            }
+
             if !*skip_build && let Some(m) = &manifest {
                 if let Some(cmd) = &m.build.frontend_cmd {
-                    run_local_build_cmd(dir, cmd, format == OutputFormat::Json)?;
+                    run_local_shell_cmd(dir, "build", cmd, &[], format == OutputFormat::Json)?;
                 }
                 if let Some(cmd) = &m.build.wasm_cmd {
-                    run_local_build_cmd(dir, cmd, format == OutputFormat::Json)?;
+                    run_local_shell_cmd(dir, "build", cmd, &[], format == OutputFormat::Json)?;
                 }
             }
 
@@ -975,6 +1007,12 @@ allowed_egress_origins = []
                     .and_then(|m| m.build.wasm_file.as_ref())
                     .map(|p| dir.join(p))
             });
+            let resolved_mig_dir = migrations_dir.clone().or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.build.migrations_dir.as_ref())
+                    .map(|p| dir.join(p))
+            });
             let resolved_mig = migration_file.clone().or_else(|| {
                 manifest
                     .as_ref()
@@ -1008,18 +1046,33 @@ allowed_egress_origins = []
                 _ => None,
             };
 
-            let migration_source = match resolved_mig {
-                Some(m_path) if m_path.is_file() => Some(
-                    fs::read_to_string(&m_path)
-                        .map_err(|e| format!("read '{}': {e}", m_path.display()))?,
-                ),
-                Some(m_path) if migration_file.is_some() => {
+            let ordered_migrations = match resolved_mig_dir {
+                Some(m_dir) if m_dir.is_dir() => collect_ordered_migrations(&m_dir)?,
+                Some(m_dir) if migrations_dir.is_some() => {
                     return Err(format!(
-                        "migration file '{}' does not exist",
-                        m_path.display()
+                        "migrations directory '{}' does not exist",
+                        m_dir.display()
                     ));
                 }
-                _ => None,
+                _ => Vec::new(),
+            };
+
+            let migration_source = if ordered_migrations.is_empty() {
+                match resolved_mig {
+                    Some(m_path) if m_path.is_file() => Some(
+                        fs::read_to_string(&m_path)
+                            .map_err(|e| format!("read '{}': {e}", m_path.display()))?,
+                    ),
+                    Some(m_path) if migration_file.is_some() => {
+                        return Err(format!(
+                            "migration file '{}' does not exist",
+                            m_path.display()
+                        ));
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
 
             let res = auth
@@ -1031,6 +1084,7 @@ allowed_egress_origins = []
                         "frontend_tar_gz_b64": frontend_b64,
                         "wasm_b64": wasm_b64,
                         "migration_source": migration_source,
+                        "migrations": ordered_migrations,
                         "promote": promote,
                         "ttl_hours": ttl_hours,
                     })),
@@ -1149,6 +1203,7 @@ allowed_egress_origins = []
             slug,
             revision,
             comment,
+            skip_verify,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
             let res = auth
@@ -1158,6 +1213,7 @@ allowed_egress_origins = []
                     Some(serde_json::json!({
                         "revision_seq": revision,
                         "comment": comment,
+                        "skip_verify": skip_verify,
                     })),
                 )
                 .await?;
@@ -1203,11 +1259,33 @@ allowed_egress_origins = []
 
         Commands::Verify {
             slug,
+            dir,
             revision,
             path,
             expect_status,
+            smoke_cmd,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let manifest_path = dir.join("cercis.toml");
+            let manifest = if manifest_path.is_file() {
+                let raw = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("read '{}': {e}", manifest_path.display()))?;
+                Some(CercisManifest::parse_toml(&raw).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
+            let effective_path = path
+                .clone()
+                .or_else(|| manifest.as_ref().and_then(|m| m.test.health_path.clone()))
+                .unwrap_or_else(|| "/".to_owned());
+            let effective_expect_status = expect_status
+                .or_else(|| manifest.as_ref().and_then(|m| m.test.expect_status))
+                .unwrap_or(200);
+            let effective_smoke_cmd = smoke_cmd
+                .clone()
+                .or_else(|| manifest.as_ref().and_then(|m| m.test.smoke_cmd.clone()));
+
             let health = auth
                 .api_json(reqwest::Method::GET, "/api/v1/health", None)
                 .await?;
@@ -1217,25 +1295,26 @@ allowed_egress_origins = []
                 None => format!("{slug}.{base_domain}"),
             };
 
-            let clean_path = if path.starts_with('/') {
-                path.clone()
+            let clean_path = if effective_path.starts_with('/') {
+                effective_path
             } else {
-                format!("/{path}")
+                format!("/{effective_path}")
             };
             // If `server_url` is a loopback IP/localhost dev address without DNS wildcard resolution,
             // connect directly to `server_url` with `x-cercis-host: <virtual_host>`; otherwise probe the real URL!
             let is_local_dev =
                 auth.server_url.contains("127.0.0.1") || auth.server_url.contains("localhost");
-            let probe_url = if is_local_dev {
-                format!("{}{clean_path}", auth.server_url)
+            let target_base_url = if is_local_dev {
+                auth.server_url.clone()
             } else {
                 let scheme = if auth.server_url.starts_with("https://") {
                     "https"
                 } else {
                     "http"
                 };
-                format!("{scheme}://{virtual_host}{clean_path}")
+                format!("{scheme}://{virtual_host}")
             };
+            let probe_url = format!("{target_base_url}{clean_path}");
 
             let started = Instant::now();
             let mut req = auth.http.get(&probe_url);
@@ -1273,29 +1352,72 @@ allowed_egress_origins = []
                 .and_then(|v| v.get("logs").cloned())
                 .unwrap_or_else(|| serde_json::json!([]));
 
-            let passed = actual_status == *expect_status;
+            let passed = actual_status == effective_expect_status;
+            if !passed {
+                return Err(format!(
+                    "verification failed for {virtual_host}{clean_path}: expected HTTP {effective_expect_status}, got {actual_status} ({body_preview})"
+                ));
+            }
+
+            let mut smoke_ran = false;
+            if let Some(cmd) = &effective_smoke_cmd {
+                let rev_str = revision
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| served_rev.trim_start_matches('r').to_owned());
+                let envs = [
+                    ("CERCIS_TARGET_URL", target_base_url.as_str()),
+                    ("CERCIS_VIRTUAL_HOST", virtual_host.as_str()),
+                    ("CERCIS_APP_SLUG", slug.as_str()),
+                    ("CERCIS_REVISION", rev_str.as_str()),
+                ];
+                run_local_shell_cmd(dir, "smoke", cmd, &envs, format == OutputFormat::Json)?;
+                smoke_ran = true;
+            }
+
+            let resolved_seq = revision.or_else(|| {
+                served_rev
+                    .strip_prefix('r')
+                    .and_then(|s| s.parse::<u64>().ok())
+            });
+            let mut verified_recorded = false;
+            if let Some(seq) = resolved_seq {
+                let summary_text = format!(
+                    "HTTP {actual_status} on {clean_path} ({elapsed_ms}ms){}",
+                    if smoke_ran { " + smoke_cmd PASS" } else { "" }
+                );
+                let _ = auth
+                    .api_json(
+                        reqwest::Method::POST,
+                        &format!("/api/v1/apps/{slug}/revisions/{seq}/verify"),
+                        Some(serde_json::json!({
+                            "passed": true,
+                            "summary": summary_text,
+                        })),
+                    )
+                    .await?;
+                verified_recorded = true;
+            }
+
             let report = serde_json::json!({
-                "ok": passed,
+                "ok": true,
                 "slug": slug,
                 "virtual_host": virtual_host,
                 "path": clean_path,
-                "expected_status": expect_status,
+                "expected_status": effective_expect_status,
                 "actual_status": actual_status,
                 "served_revision": served_rev,
                 "latency_ms": elapsed_ms,
+                "smoke_ran": smoke_ran,
+                "verified_recorded": verified_recorded,
                 "body_preview": body_preview,
                 "recent_logs": recent_logs,
             });
-            if !passed {
-                return Err(format!(
-                    "verification failed for {virtual_host}{clean_path}: expected HTTP {expect_status}, got {actual_status} ({body_preview})"
-                ));
-            }
             print_output(
                 format,
                 &report,
                 &format!(
-                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms)"
+                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms{})",
+                    if verified_recorded { ", verified" } else { "" }
                 ),
             );
         }
@@ -1413,11 +1535,18 @@ fn try_open_browser(url: &str) {
         .spawn();
 }
 
-fn run_local_build_cmd(dir: &Path, cmd: &str, quiet_stdout: bool) -> Result<(), String> {
+fn run_local_shell_cmd(
+    dir: &Path,
+    phase: &str,
+    cmd: &str,
+    envs: &[(&str, &str)],
+    quiet_stdout: bool,
+) -> Result<(), String> {
     if !quiet_stdout {
-        eprintln!("running build: {cmd}");
+        eprintln!("running {phase}: {cmd}");
     }
-    let status = ProcessCommand::new("sh")
+    let mut command = ProcessCommand::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
@@ -1426,13 +1555,39 @@ fn run_local_build_cmd(dir: &Path, cmd: &str, quiet_stdout: bool) -> Result<(), 
         } else {
             Stdio::inherit()
         })
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let status = command
         .status()
-        .map_err(|e| format!("spawn build command '{cmd}': {e}"))?;
+        .map_err(|e| format!("spawn {phase} command '{cmd}': {e}"))?;
     if !status.success() {
-        return Err(format!("build command failed ({status}): {cmd}"));
+        return Err(format!("{phase} command failed ({status}): {cmd}"));
     }
     Ok(())
+}
+
+fn collect_ordered_migrations(dir: &Path) -> Result<Vec<MigrationScript>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("read '{}': {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("unid") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            files.push((name, path));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut scripts = Vec::with_capacity(files.len());
+    for (name, path) in files {
+        let source = fs::read_to_string(&path)
+            .map_err(|e| format!("read migration '{}': {e}", path.display()))?;
+        if !source.trim().is_empty() {
+            scripts.push(MigrationScript::from_source(name, source));
+        }
+    }
+    Ok(scripts)
 }
 
 fn pack_dir_to_tar_gz(root: &Path) -> Result<Vec<u8>, String> {

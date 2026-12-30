@@ -160,6 +160,17 @@ pub enum HostRoute {
 /// - `r<seq>--<slug>.<base_domain>` -> [`HostRoute::RevisionPreview`]
 /// - `<slug>.<base_domain>` -> [`HostRoute::ActiveApp`]
 pub fn classify_host(raw_host: &str, base_domain: &str) -> Result<HostRoute> {
+    classify_host_with_consoles(raw_host, base_domain, &[])
+}
+
+/// Classify an HTTP `Host` header against `base_domain` and additional explicit
+/// `console_hosts` (for example `base_domain = "apps.topix.im"` and
+/// `console_hosts = ["cercis.topix.im", "apps.topix.im"]`).
+pub fn classify_host_with_consoles(
+    raw_host: &str,
+    base_domain: &str,
+    console_hosts: &[String],
+) -> Result<HostRoute> {
     let host = strip_port(raw_host)
         .trim_end_matches('.')
         .to_ascii_lowercase();
@@ -167,7 +178,18 @@ pub fn classify_host(raw_host: &str, base_domain: &str) -> Result<HostRoute> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
-    if host.is_empty() || host == base || host == "localhost" || host == "127.0.0.1" {
+    let is_extra_console = console_hosts.iter().any(|candidate| {
+        strip_port(candidate)
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&host)
+    });
+
+    if host.is_empty()
+        || host == base
+        || is_extra_console
+        || host == "localhost"
+        || host == "127.0.0.1"
+    {
         return Ok(HostRoute::ControlPlane);
     }
 
@@ -275,6 +297,8 @@ pub struct AppRecord {
     #[serde(default)]
     pub env_vars_enc: BTreeMap<String, String>,
     pub require_approval: bool,
+    #[serde(default)]
+    pub require_verified: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -304,6 +328,29 @@ pub enum RevisionDbMode {
     ForkedPreview,
 }
 
+/// Ordered, checksummed database migration script attached to a Revision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationScript {
+    pub name: String,
+    pub sha256: String,
+    pub source: String,
+}
+
+impl MigrationScript {
+    /// Build a checksummed migration script from a file name and UTF-8 UnionID query source.
+    pub fn from_source(name: impl Into<String>, source: impl Into<String>) -> Self {
+        let name = name.into();
+        let source = source.into();
+        let digest = Sha256::digest(source.as_bytes());
+        let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Self {
+            name,
+            sha256,
+            source,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevisionRecord {
     pub id: u64,
@@ -315,11 +362,21 @@ pub struct RevisionRecord {
     pub frontend_sha256: Option<String>,
     pub wasm_sha256: Option<String>,
     pub migration_source: Option<String>,
+    #[serde(default)]
+    pub migrations: Vec<MigrationScript>,
     pub db_mode: RevisionDbMode,
     pub db_name: String,
     pub db_token_enc: String,
     pub clone_mode: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub verified_at_ms: Option<i64>,
+    #[serde(default)]
+    pub verify_summary: Option<String>,
+    #[serde(default)]
+    pub pre_promote_backup_db: Option<String>,
     pub expires_at_ms: Option<i64>,
     pub created_by: u64,
     pub created_at_ms: i64,
@@ -431,6 +488,8 @@ pub struct CercisManifest {
     #[serde(default)]
     pub build: ManifestBuildSection,
     #[serde(default)]
+    pub test: ManifestTestSection,
+    #[serde(default)]
     pub runtime: ManifestRuntimeSection,
 }
 
@@ -452,7 +511,16 @@ pub struct ManifestBuildSection {
     pub frontend_dir: Option<String>,
     pub wasm_cmd: Option<String>,
     pub wasm_file: Option<String>,
+    pub migrations_dir: Option<String>,
     pub migration_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManifestTestSection {
+    pub local_cmd: Option<String>,
+    pub health_path: Option<String>,
+    pub expect_status: Option<u16>,
+    pub smoke_cmd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -635,6 +703,24 @@ mod tests {
         assert!(classify_host("r12.my-todo.apps.topix.im", "apps.topix.im").is_err());
         // Sibling subdomains on root domain (`timegrass.topix.im`) never match `apps.topix.im`.
         assert!(classify_host("timegrass.topix.im", "apps.topix.im").is_err());
+
+        // Extra console hosts (e.g. `cercis.topix.im`) map to ControlPlane without affecting siblings.
+        let consoles = vec!["cercis.topix.im".to_owned(), "apps.topix.im".to_owned()];
+        assert_eq!(
+            classify_host_with_consoles("cercis.topix.im", "apps.topix.im", &consoles).unwrap(),
+            HostRoute::ControlPlane
+        );
+        assert_eq!(
+            classify_host_with_consoles("r3--notes.apps.topix.im", "apps.topix.im", &consoles)
+                .unwrap(),
+            HostRoute::RevisionPreview {
+                slug: "notes".into(),
+                revision_seq: 3,
+            }
+        );
+        assert!(
+            classify_host_with_consoles("timegrass.topix.im", "apps.topix.im", &consoles).is_err()
+        );
     }
 
     #[test]

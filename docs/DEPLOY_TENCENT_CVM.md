@@ -24,15 +24,16 @@ rm -f /data/cercis/unionid-dbs/_probe.redb
 
 假设根域名为 `topix.im`：
 
-1. 在 DNSPod 控制台添加 **2 条 A 记录**（与根域下既有的 `timegrass.topix.im`、`copyboard.topix.im` 等记录完全独立、互不干扰）：
-   - 主机记录 `apps` → `<CVM 公网 IP>`
-   - 主机记录 `*.apps` → `<CVM 公网 IP>`
-2. 使用 `acme.sh` 配合 DNSPod API Token 自动签发并续期单层泛域名证书：
+1. 在 DNSPod 控制台添加 **3 条 A 记录**（与根域下既有的 `timegrass.topix.im`、`copyboard.topix.im` 等记录完全独立、互不干扰）：
+   - 主机记录 `cercis` → `<CVM 公网 IP>`（控制台主入口 `https://cercis.topix.im`）
+   - 主机记录 `apps` → `<CVM 公网 IP>`（控制台等价入口 `https://apps.topix.im`）
+   - 主机记录 `*.apps` → `<CVM 公网 IP>`（应用主版本与 CoW 预览泛域名）
+2. 使用 `acme.sh` 配合 DNSPod API Token 自动签发并续期包含 3 个 SAN（`cercis.topix.im`、`apps.topix.im`、`*.apps.topix.im`）的单张证书：
 
 ```bash
 export DP_Id="<你的 DNSPod Token ID>"
 export DP_Key="<你的 DNSPod Token Key>"
-sudo -E bash deploy/scripts/acme-dnspod.sh apps.topix.im /etc/cercis/tls
+sudo -E bash deploy/scripts/acme-dnspod.sh apps.topix.im /etc/cercis/tls cercis.topix.im
 ```
 
 所有主版本域名（`https://<app>.apps.topix.im`）与预览分支域名（`https://r<seq>--<app>.apps.topix.im`）均归属同一层 `*.apps.topix.im`，后续新增任意数量应用与预览快照均无需再调用 DNSPod API。
@@ -60,7 +61,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now unionid-hub cercis-apps
 ```
 
-4. 加载 `deploy/caddy/Caddyfile`（或等价 Nginx 配置），将 `apps.topix.im` 与 `*.apps.topix.im` 反向代理至 `127.0.0.1:7900`（透传 `Host` 头）。
+4. 加载 `deploy/caddy/Caddyfile`（或等价 Nginx 配置），将 `cercis.topix.im`、`apps.topix.im` 与 `*.apps.topix.im` 反向代理至 `127.0.0.1:7900`（透传 `Host` 头），`cercis-apps.service` 通过 `--console-hosts cercis.topix.im,apps.topix.im` 同时识别两个控制台域名。
 
 ## 4. 定时备份
 

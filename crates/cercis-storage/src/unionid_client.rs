@@ -4,8 +4,16 @@
 //! dynamic preview branch deletion & token revocation (`DELETE /v1/admin/dbs/{name}`),
 //! database listing (`GET /v1/admin/dbs`), and schema migration execution (`POST /v1/query`).
 
-use cercis_core::{CercisError, Result};
+use std::collections::BTreeMap;
+
+use cercis_core::{CercisError, MigrationScript, Result, now_ms, sha256_hex};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppliedMigrationsReport {
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDbInfo {
@@ -215,11 +223,25 @@ impl UnionIdClient {
         request_id: &str,
         query: &str,
     ) -> Result<serde_json::Value> {
-        let payload = serde_json::json!({
+        self.execute_query_with_params(db_token, request_id, query, None)
+            .await
+    }
+
+    async fn execute_query_with_params(
+        &self,
+        db_token: &str,
+        request_id: &str,
+        query: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let mut payload = serde_json::json!({
             "version": 1,
             "request_id": request_id,
             "query": query,
         });
+        if let Some(p) = params {
+            payload["params"] = p;
+        }
         let resp = self
             .http
             .post(format!("{}/v1/query", self.base_url))
@@ -247,4 +269,135 @@ impl UnionIdClient {
         }
         Ok(value)
     }
+
+    /// Incrementally apply ordered, checksummed [`MigrationScript`]s using an in-DB
+    /// `_cercis_migrations` ledger table.
+    pub async fn apply_incremental_migrations(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        migrations: &[MigrationScript],
+    ) -> Result<AppliedMigrationsReport> {
+        if migrations.is_empty() {
+            return Ok(AppliedMigrationsReport::default());
+        }
+
+        let applied_map = match self
+            .execute_query(
+                db_token,
+                &format!("{req_prefix}-ledger-read"),
+                "from _cercis_migrations",
+            )
+            .await
+        {
+            Ok(resp) => parse_migration_ledger_rows(&resp),
+            Err(_) => {
+                self.execute_query(
+                    db_token,
+                    &format!("{req_prefix}-ledger-init"),
+                    "type CercisMigration =\n  name text\n  sha256 text\n  applied_at_ms int\ntable _cercis_migrations CercisMigration\n  key name",
+                )
+                .await?;
+                BTreeMap::new()
+            }
+        };
+
+        let mut report = AppliedMigrationsReport::default();
+        for (idx, mig) in migrations.iter().enumerate() {
+            let name = mig.name.trim();
+            if name.is_empty()
+                || name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+            {
+                return Err(CercisError::bad_request(format!(
+                    "invalid migration name '{name}'"
+                )));
+            }
+            let actual_sha = sha256_hex(mig.source.as_bytes());
+            if !mig.sha256.is_empty() && mig.sha256 != actual_sha {
+                return Err(CercisError::bad_request(format!(
+                    "migration '{name}' sha256 mismatch (declared {}, computed {actual_sha})",
+                    mig.sha256
+                )));
+            }
+
+            if let Some(prev_sha) = applied_map.get(name) {
+                if prev_sha == &actual_sha {
+                    report.skipped.push(name.to_owned());
+                    continue;
+                }
+                return Err(CercisError::conflict(format!(
+                    "migration '{name}' was already applied with checksum {prev_sha} (got {actual_sha}); add a new numbered migration instead of editing history"
+                )));
+            }
+
+            self.execute_query(db_token, &format!("{req_prefix}-apply-{idx}"), &mig.source)
+                .await
+                .map_err(|e| {
+                    CercisError::bad_request(format!("migration '{name}' failed: {}", e.message))
+                })?;
+
+            let now = now_ms();
+            let params = serde_json::json!({
+                "row": {
+                    "type": "record",
+                    "fields": {
+                        "name": { "type": "text", "value": name },
+                        "sha256": { "type": "text", "value": actual_sha },
+                        "applied_at_ms": { "type": "int", "value": now.to_string() },
+                    }
+                }
+            });
+            self.execute_query_with_params(
+                db_token,
+                &format!("{req_prefix}-ledger-write-{idx}"),
+                "insert _cercis_migrations $row",
+                Some(params),
+            )
+            .await?;
+
+            report.applied.push(name.to_owned());
+        }
+
+        Ok(report)
+    }
+}
+
+fn parse_migration_ledger_rows(resp: &serde_json::Value) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(rows) = resp.get("rows").and_then(serde_json::Value::as_array) else {
+        return map;
+    };
+    for row in rows {
+        let name = extract_unid_text(row, "name");
+        let sha = extract_unid_text(row, "sha256");
+        if let (Some(n), Some(s)) = (name, sha) {
+            map.insert(n.to_owned(), s.to_owned());
+        }
+    }
+    map
+}
+
+fn extract_unid_text<'a>(row: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    // Standard UnionID v1 row object: `{ "name": { "type": "text", "value": "..." } }`
+    if let Some(val) = row.get(field) {
+        if let Some(s) = val.as_str() {
+            return Some(s);
+        }
+        if let Some(s) = val.get("value").and_then(serde_json::Value::as_str) {
+            return Some(s);
+        }
+    }
+    // Tagged record wrapper: `{ "type": "record", "fields": { "name": { "type": "text", "value": "..." } } }`
+    if let Some(val) = row.get("fields").and_then(|f| f.get(field)) {
+        if let Some(s) = val.as_str() {
+            return Some(s);
+        }
+        if let Some(s) = val.get("value").and_then(serde_json::Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
 }

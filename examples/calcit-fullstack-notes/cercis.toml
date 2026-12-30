@@ -8,7 +8,12 @@ frontend_cmd = "calcit calcit.cirru --entry web js && mkdir -p dist/js-out && cp
 frontend_dir = "dist"
 wasm_cmd = "mkdir -p build && calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
 wasm_file = "build/program.wasm"
-migration_file = "migrations/001_init.unid"
+migrations_dir = "migrations"
+
+[test]
+local_cmd = "calcit calcit.cirru --entry web --check-only"
+health_path = "/api/health"
+expect_status = 200
 
 [runtime]
 allowed_egress_origins = []

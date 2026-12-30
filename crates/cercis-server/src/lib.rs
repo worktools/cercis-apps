@@ -21,9 +21,10 @@ use base64::{
 };
 use cercis_core::{
     AppMemberRole, AppRecord, AppRuntimeLogEntry, ApprovalStatus, CercisError, CliDeviceAuthStatus,
-    CliDeviceSessionRecord, HostRoute, Result, RevisionDbMode, RevisionRecord, RevisionStatus,
-    SecretSealer, UserRecord, UserRole, classify_host, generate_api_token,
-    generate_cli_device_codes, hash_password, now_ms, verify_password,
+    CliDeviceSessionRecord, HostRoute, MigrationScript, Result, RevisionDbMode, RevisionRecord,
+    RevisionStatus, SecretSealer, UserRecord, UserRole, classify_host_with_consoles,
+    generate_api_token, generate_cli_device_codes, hash_password, now_ms, sha256_hex,
+    verify_password,
 };
 use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
 use cercis_storage::{
@@ -39,6 +40,7 @@ const CLI_DEVICE_TTL_MS: i64 = 10 * 60 * 1000;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub base_domain: String,
+    pub console_hosts: Vec<String>,
     pub public_scheme: String,
     pub public_port: Option<u16>,
     pub data_dir: PathBuf,
@@ -96,7 +98,12 @@ impl ServerState {
     pub fn format_host_url(&self, subdomain_prefix: Option<&str>) -> String {
         let host = match subdomain_prefix {
             Some(prefix) => format!("{prefix}.{}", self.config.base_domain),
-            None => self.config.base_domain.clone(),
+            None => self
+                .config
+                .console_hosts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.config.base_domain.clone()),
         };
         match self.config.public_port {
             Some(port) if port != 80 && port != 443 => {
@@ -194,6 +201,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/api/v1/apps/{slug}/revisions/{seq}/pin",
             post(api_pin_revision),
         )
+        .route(
+            "/api/v1/apps/{slug}/revisions/{seq}/verify",
+            post(api_mark_revision_verified),
+        )
         .route("/api/v1/apps/{slug}/promote", post(api_promote_app))
         .route("/api/v1/apps/{slug}/rollback", post(api_rollback_app))
         .route("/api/v1/apps/{slug}/logs", get(api_app_logs))
@@ -235,7 +246,11 @@ async fn host_dispatch_middleware(
         .unwrap_or("")
         .to_owned();
 
-    let route = match classify_host(&raw_host, &state.config.base_domain) {
+    let route = match classify_host_with_consoles(
+        &raw_host,
+        &state.config.base_domain,
+        &state.config.console_hosts,
+    ) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
@@ -372,6 +387,7 @@ async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
             "service": "cercis-apps",
             "version": env!("CARGO_PKG_VERSION"),
             "base_domain": state.config.base_domain,
+            "console_hosts": state.config.console_hosts,
             "loaded_wasm_components": state.runtime.loaded_count(),
             "user_count": user_count,
             "bootstrap_needed": user_count == 0,
@@ -755,6 +771,7 @@ fn serialize_app_view(state: &ServerState, app: &AppRecord) -> serde_json::Value
         "allowed_egress_origins": app.allowed_egress_origins,
         "env_keys": app.env_vars_enc.keys().cloned().collect::<Vec<_>>(),
         "require_approval": app.require_approval,
+        "require_verified": app.require_verified,
         "created_at_ms": app.created_at_ms,
         "updated_at_ms": app.updated_at_ms,
     })
@@ -771,11 +788,16 @@ fn serialize_revision_view(state: &ServerState, rev: &RevisionRecord) -> serde_j
         "summary": rev.summary,
         "frontend_sha256": rev.frontend_sha256,
         "wasm_sha256": rev.wasm_sha256,
-        "has_migration": rev.migration_source.is_some(),
+        "has_migration": rev.migration_source.is_some() || !rev.migrations.is_empty(),
+        "migration_count": rev.migrations.len(),
         "db_mode": rev.db_mode,
         "db_name": rev.db_name,
         "clone_mode": rev.clone_mode,
         "pinned": rev.pinned,
+        "verified": rev.verified,
+        "verified_at_ms": rev.verified_at_ms,
+        "verify_summary": rev.verify_summary,
+        "pre_promote_backup_db": rev.pre_promote_backup_db,
         "expires_at_ms": rev.expires_at_ms,
         "preview_url": state.format_host_url(Some(&preview_prefix)),
         "created_by": rev.created_by,
@@ -802,6 +824,8 @@ struct CreateAppReq {
     api_prefix: Option<String>,
     #[serde(default)]
     require_approval: bool,
+    #[serde(default)]
+    require_verified: bool,
 }
 
 async fn api_create_app(
@@ -841,6 +865,7 @@ async fn api_create_app(
         prod_db_token_enc: sealed_tok,
         api_prefix: req.api_prefix.unwrap_or_else(|| "/api/".to_owned()),
         require_approval: req.require_approval,
+        require_verified: req.require_verified,
     });
     match created {
         Ok(app) => {
@@ -913,6 +938,7 @@ struct PatchAppReq {
     name: Option<String>,
     api_prefix: Option<String>,
     require_approval: Option<bool>,
+    require_verified: Option<bool>,
 }
 
 async fn api_patch_app(
@@ -937,6 +963,9 @@ async fn api_patch_app(
         }
         if let Some(req_app) = req.require_approval {
             app.require_approval = req_app;
+        }
+        if let Some(req_ver) = req.require_verified {
+            app.require_verified = req_ver;
         }
         let updated = state.meta.update_app(app)?;
         Ok(serde_json::json!({
@@ -1158,6 +1187,8 @@ pub struct DeployRevisionRequest {
     pub wasm_b64: Option<String>,
     #[serde(default)]
     pub migration_source: Option<String>,
+    #[serde(default)]
+    pub migrations: Vec<MigrationScript>,
     #[serde(default = "default_true")]
     pub inherit_previous: bool,
     #[serde(default)]
@@ -1270,27 +1301,39 @@ async fn api_deploy_revision(
         Err(e) => return error_response(e),
     };
 
+    let mut effective_migrations = req.migrations;
     let migration_clean = req
         .migration_source
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-
-    // 4. Validate migration script safely on the isolated CoW preview branch first!
-    if let Some(script) = &migration_clean
-        && let Err(err) = state
-            .unionid
-            .execute_query(
-                &forked.token,
-                &format!("cercis-preview-mig-{}-{seq}", app.slug),
-                script,
-            )
-            .await
+    if effective_migrations.is_empty()
+        && let Some(legacy_src) = &migration_clean
     {
-        let _ = state.unionid.delete_db(&preview_db_name).await;
-        return error_response(err);
+        effective_migrations.push(MigrationScript {
+            name: "001_inline.unid".to_owned(),
+            sha256: sha256_hex(legacy_src.as_bytes()),
+            source: legacy_src.clone(),
+        });
     }
+
+    // 4. Validate ordered incremental migrations safely on the isolated CoW preview branch first!
+    let mig_report = match state
+        .unionid
+        .apply_incremental_migrations(
+            &forked.token,
+            &format!("cercis-preview-mig-{}-{seq}", app.slug),
+            &effective_migrations,
+        )
+        .await
+    {
+        Ok(report) => report,
+        Err(err) => {
+            let _ = state.unionid.delete_db(&preview_db_name).await;
+            return error_response(err);
+        }
+    };
 
     let sealed_preview_tok = match state.sealer.seal(&forked.token) {
         Ok(s) => s,
@@ -1316,11 +1359,16 @@ async fn api_deploy_revision(
         frontend_sha256,
         wasm_sha256,
         migration_source: migration_clean,
+        migrations: effective_migrations,
         db_mode: RevisionDbMode::ForkedPreview,
         db_name: preview_db_name.clone(),
         db_token_enc: sealed_preview_tok,
         clone_mode: forked.clone_mode.clone(),
         pinned: false,
+        verified: false,
+        verified_at_ms: None,
+        verify_summary: None,
+        pre_promote_backup_db: None,
         expires_at_ms,
         created_by: user.id,
         created_at_ms: now,
@@ -1343,7 +1391,7 @@ async fn api_deploy_revision(
     );
 
     if req.promote {
-        match execute_promote(&state, &user, &app, role, seq, "promote on deploy").await {
+        match execute_promote(&state, &user, &app, role, seq, "promote on deploy", true).await {
             Ok(outcome) => return (StatusCode::CREATED, Json(outcome)).into_response(),
             Err(e) => return error_response(e),
         }
@@ -1354,6 +1402,8 @@ async fn api_deploy_revision(
         Json(serde_json::json!({
             "ok": true,
             "promoted": false,
+            "migrations_applied": mig_report.applied,
+            "migrations_skipped": mig_report.skipped,
             "revision": serialize_revision_view(&state, &saved_rev),
         })),
     )
@@ -1438,10 +1488,55 @@ async fn api_delete_revision(
 }
 
 #[derive(Deserialize)]
+struct MarkVerifiedReq {
+    #[serde(default = "default_true")]
+    passed: bool,
+    #[serde(default)]
+    summary: String,
+}
+
+async fn api_mark_revision_verified(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath((slug, seq)): AxumPath<(String, u64)>,
+    Json(req): Json<MarkVerifiedReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_deploy() {
+            return Err(CercisError::forbidden("Maintainer or Owner role required"));
+        }
+        let mut rev = state
+            .meta
+            .get_revision(app.id, seq)?
+            .ok_or_else(|| CercisError::not_found(format!("revision r{seq} not found")))?;
+        rev.verified = req.passed;
+        rev.verified_at_ms = Some(now_ms());
+        rev.verify_summary = Some(req.summary.clone());
+        state.meta.update_revision(&rev)?;
+        state.meta.append_audit_log(
+            user.id,
+            Some(&slug),
+            "revision.verify",
+            &format!("r{seq}"),
+            format!("passed={} {}", req.passed, req.summary),
+        )?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "revision": serialize_revision_view(&state, &rev),
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
 struct PromoteReq {
     revision_seq: u64,
     #[serde(default)]
     comment: String,
+    #[serde(default)]
+    skip_verify: bool,
 }
 
 async fn api_promote_app(
@@ -1461,7 +1556,17 @@ async fn api_promote_app(
     if !role.can_deploy() {
         return error_response(CercisError::forbidden("Maintainer or Owner role required"));
     }
-    match execute_promote(&state, &user, &app, role, req.revision_seq, &req.comment).await {
+    match execute_promote(
+        &state,
+        &user,
+        &app,
+        role,
+        req.revision_seq,
+        &req.comment,
+        req.skip_verify,
+    )
+    .await
+    {
         Ok(val) => Json(val).into_response(),
         Err(e) => error_response(e),
     }
@@ -1474,6 +1579,7 @@ async fn execute_promote(
     role: AppMemberRole,
     target_seq: u64,
     comment: &str,
+    skip_verify: bool,
 ) -> Result<serde_json::Value> {
     let mut target_rev = state
         .meta
@@ -1482,6 +1588,12 @@ async fn execute_promote(
     if target_rev.status == RevisionStatus::Expired {
         return Err(CercisError::bad_request(format!(
             "revision r{target_seq} has expired; deploy a new snapshot instead"
+        )));
+    }
+    if app.require_verified && !target_rev.verified && !skip_verify {
+        return Err(CercisError::conflict(format!(
+            "revision r{target_seq} has not passed verification; run `cercis verify {} --revision {target_seq}` or pass `--skip-verify`",
+            app.slug
         )));
     }
 
@@ -1513,9 +1625,21 @@ async fn apply_promote_now(
     mut app: AppRecord,
     target_rev: &mut RevisionRecord,
 ) -> Result<serde_json::Value> {
-    // If the revision carries a schema migration script, take a CoW safety backup of prod_db
-    // first and then execute the migration against `app.prod_db_name` (preserving prod data!).
-    if let Some(script) = &target_rev.migration_source {
+    // If the revision carries ordered migrations, take a CoW safety backup of prod_db
+    // first and apply ONLY unapplied migrations incrementally via `_cercis_migrations` ledger.
+    let mut applied_on_prod = Vec::new();
+    let mut skipped_on_prod = Vec::new();
+    let mut effective_migrations = target_rev.migrations.clone();
+    if effective_migrations.is_empty()
+        && let Some(script) = &target_rev.migration_source
+    {
+        effective_migrations.push(MigrationScript {
+            name: "001_inline.unid".to_owned(),
+            sha256: sha256_hex(script.as_bytes()),
+            source: script.clone(),
+        });
+    }
+    if !effective_migrations.is_empty() {
         let backup_name = format!(
             "app_{}_pre_r{}_{}",
             app.slug.replace('-', "_"),
@@ -1526,15 +1650,18 @@ async fn apply_promote_now(
             .unionid
             .fork_db(&app.prod_db_name, &backup_name, None, false)
             .await?;
+        target_rev.pre_promote_backup_db = Some(backup_name);
         let prod_token = state.sealer.open(&app.prod_db_token_enc)?;
-        state
+        let report = state
             .unionid
-            .execute_query(
+            .apply_incremental_migrations(
                 &prod_token,
                 &format!("cercis-prod-mig-{}-{}", app.slug, target_rev.seq),
-                script,
+                &effective_migrations,
             )
             .await?;
+        applied_on_prod = report.applied;
+        skipped_on_prod = report.skipped;
     }
 
     if let Some(prev_seq) = app.active_revision_seq
@@ -1564,6 +1691,8 @@ async fn apply_promote_now(
         "ok": true,
         "promoted": true,
         "previous_revision_seq": previous_active,
+        "migrations_applied": applied_on_prod,
+        "migrations_skipped": skipped_on_prod,
         "active_url": state.format_host_url(Some(&updated_app.slug)),
         "app": serialize_app_view(state, &updated_app),
         "revision": serialize_revision_view(state, target_rev),
@@ -1600,8 +1729,9 @@ async fn api_rollback_app(
         ));
     };
 
-    // Do not re-run DDL migration on rollback; restore code pointer onto prod_db.
+    // Do not re-run DDL migrations on rollback; restore code pointer onto prod_db.
     candidate.migration_source = None;
+    candidate.migrations.clear();
     match apply_promote_now(&state, user.id, app, &mut candidate).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => error_response(e),
