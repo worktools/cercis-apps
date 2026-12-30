@@ -272,16 +272,66 @@ enum Commands {
         slug: String,
         #[arg(long)]
         revision: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
     /// Inspect aggregated WASI 5xx/trap/timeout and frontend JS errors (single app or across all apps).
     Errors {
         slug: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
-    /// Inspect or query an application's production or CoW preview UnionID database.
+    /// Run a 7-point live health & troubleshooting diagnostic (domain, HTML/CDN assets, WASI, auth, DB, recent errors).
+    Doctor {
+        slug: String,
+        /// Diagnose a specific preview revision (`rev<seq>--<slug>`) instead of active production.
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Send a traced HTTP request (`x-cercis-request-id`) and automatically display matching WASI stderr/error logs.
+    Trace {
+        slug: String,
+        #[arg(default_value = "/api/health")]
+        path: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Optional JSON or text request body.
+        #[arg(long)]
+        data: Option<String>,
+        /// Additional request headers in `Key: Value` format (repeatable).
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Optional per-app end-user Bearer token (`cercis_u_...`).
+        #[arg(long)]
+        app_token: Option<String>,
+    },
+    /// Print built-in compact developer & AI Agent contracts (offline: CLI, manifest, UnionID, auth, CDN).
+    Docs {
+        /// Compact full contract for AI Agents (default when no topic flag is passed).
+        #[arg(long)]
+        contract: bool,
+        /// UnionID DDL & pipeline query quick reference.
+        #[arg(long)]
+        unid: bool,
+        /// Per-app `/_cercis/auth/*` & `/_cercis/files/presign` contract.
+        #[arg(long)]
+        auth: bool,
+        /// Global `/cercis/<slug>/` COS/CDN & HTML path rules.
+        #[arg(long)]
+        cdn: bool,
+    },
+    /// Manage per-app `/_cercis/auth/*` end-user accounts (works even when public signup is disabled).
+    Auth {
+        #[command(subcommand)]
+        command: AppAuthAdminCommand,
+    },
+    /// Inspect, query, snapshot, restore, or export an application's UnionID database.
     Db {
         #[command(subcommand)]
         command: DbCommand,
@@ -377,6 +427,62 @@ enum RevCommand {
         slug: String,
         seq: u64,
     },
+    /// Clean up old unpinned non-active preview/archived revisions and reclaim their CoW databases.
+    Prune {
+        slug: String,
+        /// Number of newest non-active revisions to keep alongside active & pinned revisions.
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AppAuthAdminCommand {
+    /// List end-users registered in `_cercis_auth_users` for an app.
+    Users {
+        slug: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Create an end-user account directly (works even when `allow_signup: false`).
+    CreateUser {
+        slug: String,
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        password: String,
+        #[arg(long, default_value = "")]
+        email: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Reset an end-user's password.
+    ResetPassword {
+        slug: String,
+        username: String,
+        #[arg(long)]
+        password: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Update an end-user's role (`member` or `admin`).
+    SetRole {
+        slug: String,
+        username: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Delete an end-user account and revoke all their active sessions.
+    DeleteUser {
+        slug: String,
+        username: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -400,6 +506,23 @@ enum DbCommand {
     /// List end-users registered via `/_cercis/auth/*` (`_cercis_auth_users`) for an application.
     Users {
         slug: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// List per-app CoW database snapshots (both manual and pre-promote backups).
+    Snapshots { slug: String },
+    /// Create an instant XFS CoW (`reflink`) snapshot of an application's production database.
+    SnapshotCreate {
+        slug: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Atomically restore an app's production database from a CoW snapshot (takes a safety backup first).
+    Restore { slug: String, snapshot_name: String },
+    /// Export all rows of a table as JSON (read-only).
+    Export {
+        slug: String,
+        table: String,
         #[arg(long)]
         revision: Option<u64>,
     },
@@ -1456,6 +1579,21 @@ async fn run(cli: Cli) -> Result<(), String> {
                         &format!("deleted preview revision {slug} r{seq} and reclaimed CoW DB"),
                     );
                 }
+                RevCommand::Prune { slug, keep } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/revisions/prune"),
+                            Some(serde_json::json!({ "keep": keep })),
+                        )
+                        .await?;
+                    let cnt = res["pruned_count"].as_u64().unwrap_or(0);
+                    print_output(
+                        format,
+                        &res,
+                        &format!("pruned {cnt} old unpinned revision(s) on '{slug}' (keep={keep})"),
+                    );
+                }
             }
         }
 
@@ -1734,27 +1872,34 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Logs {
             slug,
             revision,
+            request_id,
             limit,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-            let url = match revision {
-                Some(seq) => format!("/api/v1/apps/{slug}/logs?revision={seq}&limit={limit}"),
-                None => format!("/api/v1/apps/{slug}/logs?limit={limit}"),
-            };
+            let mut url = format!("/api/v1/apps/{slug}/logs?limit={limit}");
+            if let Some(seq) = revision {
+                url.push_str(&format!("&revision={seq}"));
+            }
+            if let Some(rid) = request_id {
+                url.push_str(&format!("&request_id={rid}"));
+            }
             let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
             let mut lines = Vec::new();
             if let Some(entries) = res["logs"].as_array() {
                 for e in entries {
                     let rev = e["revision_seq"].as_u64().unwrap_or(0);
+                    let rid = e["request_id"].as_str().unwrap_or("-");
                     let m = e["method"].as_str().unwrap_or("-");
                     let p = e["path"].as_str().unwrap_or("-");
                     let s = e["status"].as_u64().unwrap_or(0);
                     let d = e["duration_ms"].as_u64().unwrap_or(0);
                     let err = e["stderr"].as_str().unwrap_or("").trim();
                     if err.is_empty() {
-                        lines.push(format!("[r{rev}] {m} {p} -> {s} ({d}ms)"));
+                        lines.push(format!("[r{rev} {rid}] {m} {p} -> {s} ({d}ms)"));
                     } else {
-                        lines.push(format!("[r{rev}] {m} {p} -> {s} ({d}ms)\n  stderr: {err}"));
+                        lines.push(format!(
+                            "[r{rev} {rid}] {m} {p} -> {s} ({d}ms)\n  stderr: {err}"
+                        ));
                     }
                 }
             }
@@ -1769,24 +1914,34 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
         }
 
-        Commands::Errors { slug, limit } => {
+        Commands::Errors {
+            slug,
+            request_id,
+            limit,
+        } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
-            let url = match slug {
+            let mut url = match slug {
                 Some(s) => format!("/api/v1/apps/{s}/errors?limit={limit}"),
                 None => format!("/api/v1/errors?limit={limit}"),
             };
+            if let Some(rid) = request_id {
+                url.push_str(&format!("&request_id={rid}"));
+            }
             let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
             let mut lines = Vec::new();
             if let Some(entries) = res["errors"].as_array() {
                 for e in entries {
                     let app_s = e["app_slug"].as_str().unwrap_or("-");
                     let rev = e["revision_seq"].as_u64().unwrap_or(0);
+                    let rid = e["request_id"].as_str().unwrap_or("-");
                     let src = e["source"].as_str().unwrap_or("-");
                     let m = e["method"].as_str().unwrap_or("-");
                     let p = e["path"].as_str().unwrap_or("-");
                     let st = e["status"].as_u64().unwrap_or(0);
                     let msg = e["message"].as_str().unwrap_or("").trim();
-                    lines.push(format!("[{app_s} r{rev}] ({src}) {m} {p} -> {st}\n  {msg}"));
+                    lines.push(format!(
+                        "[{app_s} r{rev} {rid}] ({src}) {m} {p} -> {st}\n  {msg}"
+                    ));
                 }
             }
             print_output(
@@ -1798,6 +1953,171 @@ async fn run(cli: Cli) -> Result<(), String> {
                     lines.join("\n")
                 },
             );
+        }
+
+        Commands::Doctor { slug, revision } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let (report, summary) = run_app_doctor(&auth, slug, *revision).await?;
+            print_output(format, &report, &summary);
+        }
+
+        Commands::Trace {
+            slug,
+            path,
+            method,
+            revision,
+            data,
+            headers,
+            app_token,
+        } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let (report, summary) = run_app_trace(
+                &auth,
+                slug,
+                path,
+                method,
+                *revision,
+                data.as_deref(),
+                headers,
+                app_token.as_deref(),
+            )
+            .await?;
+            print_output(format, &report, &summary);
+        }
+
+        Commands::Docs {
+            contract,
+            unid,
+            auth,
+            cdn,
+        } => {
+            let text = render_embedded_docs(*contract, *unid, *auth, *cdn);
+            print_output(
+                format,
+                &serde_json::json!({ "ok": true, "docs": text }),
+                &text,
+            );
+        }
+
+        Commands::Auth { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                AppAuthAdminCommand::Users { slug, revision } => {
+                    let url = match revision {
+                        Some(seq) => format!("/api/v1/apps/{slug}/auth-users?revision={seq}"),
+                        None => format!("/api/v1/apps/{slug}/auth-users"),
+                    };
+                    let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
+                    let mut lines = Vec::new();
+                    if let Some(users) = res["users"].as_array() {
+                        for u in users {
+                            let id = u["id"].as_str().unwrap_or("-");
+                            let uname = u["username"].as_str().unwrap_or("-");
+                            let role = u["role"].as_str().unwrap_or("-");
+                            let email = u["email"].as_str().unwrap_or("");
+                            lines.push(format!("{uname:<20} role={role:<8} id={id}  {email}"));
+                        }
+                    }
+                    print_output(
+                        format,
+                        &res,
+                        &if lines.is_empty() {
+                            "no registered app users".into()
+                        } else {
+                            lines.join("\n")
+                        },
+                    );
+                }
+                AppAuthAdminCommand::CreateUser {
+                    slug,
+                    username,
+                    password,
+                    email,
+                    role,
+                    revision,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/auth-users"),
+                            Some(serde_json::json!({
+                                "username": username,
+                                "password": password,
+                                "email": email,
+                                "role": role,
+                                "revision": revision,
+                            })),
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("created app user '{username}' (role={role}) on '{slug}'"),
+                    );
+                }
+                AppAuthAdminCommand::ResetPassword {
+                    slug,
+                    username,
+                    password,
+                    revision,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::PATCH,
+                            &format!("/api/v1/apps/{slug}/auth-users/{username}"),
+                            Some(serde_json::json!({
+                                "password": password,
+                                "revision": revision,
+                            })),
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("reset password for app user '{username}' on '{slug}'"),
+                    );
+                }
+                AppAuthAdminCommand::SetRole {
+                    slug,
+                    username,
+                    role,
+                    revision,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::PATCH,
+                            &format!("/api/v1/apps/{slug}/auth-users/{username}"),
+                            Some(serde_json::json!({
+                                "role": role,
+                                "revision": revision,
+                            })),
+                        )
+                        .await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("updated app user '{username}' role -> '{role}' on '{slug}'"),
+                    );
+                }
+                AppAuthAdminCommand::DeleteUser {
+                    slug,
+                    username,
+                    revision,
+                } => {
+                    let url = match revision {
+                        Some(seq) => {
+                            format!("/api/v1/apps/{slug}/auth-users/{username}?revision={seq}")
+                        }
+                        None => format!("/api/v1/apps/{slug}/auth-users/{username}"),
+                    };
+                    let res = auth.api_json(reqwest::Method::DELETE, &url, None).await?;
+                    print_output(
+                        format,
+                        &res,
+                        &format!("deleted app user '{username}' on '{slug}'"),
+                    );
+                }
+            }
         }
 
         Commands::Db { command } => {
@@ -1867,6 +2187,102 @@ async fn run(cli: Cli) -> Result<(), String> {
                         } else {
                             lines.join("\n")
                         },
+                    );
+                }
+                DbCommand::Snapshots { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/db/snapshots"),
+                            None,
+                        )
+                        .await?;
+                    let mut lines = vec![format!(
+                        "active prod db: {}",
+                        res["prod_db_name"].as_str().unwrap_or("-")
+                    )];
+                    if let Some(snaps) = res["snapshots"].as_array() {
+                        if snaps.is_empty() {
+                            lines.push("  (no snapshots yet)".into());
+                        }
+                        for s in snaps {
+                            let name = s["name"].as_str().unwrap_or("-");
+                            let kind = s["kind"].as_str().unwrap_or("-");
+                            let bytes = s["bytes"].as_u64().unwrap_or(0);
+                            lines.push(format!("  {name:<42} kind={kind:<12} bytes={bytes}"));
+                        }
+                    }
+                    print_output(format, &res, &lines.join("\n"));
+                }
+                DbCommand::SnapshotCreate { slug, label } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/db/snapshots"),
+                            Some(serde_json::json!({ "label": label })),
+                        )
+                        .await?;
+                    let name = res["snapshot_name"].as_str().unwrap_or("-");
+                    let mode = res["clone_mode"].as_str().unwrap_or("-");
+                    print_output(
+                        format,
+                        &res,
+                        &format!("created CoW snapshot '{name}' (mode={mode})"),
+                    );
+                }
+                DbCommand::Restore {
+                    slug,
+                    snapshot_name,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/db/restore"),
+                            Some(serde_json::json!({ "snapshot_name": snapshot_name })),
+                        )
+                        .await?;
+                    let active = res["active_prod_db"].as_str().unwrap_or("-");
+                    let safety = res["safety_backup_snapshot"].as_str().unwrap_or("-");
+                    print_output(
+                        format,
+                        &res,
+                        &format!(
+                            "restored '{slug}' prod DB from '{snapshot_name}' -> active={active}\n  safety backup: {safety}"
+                        ),
+                    );
+                }
+                DbCommand::Export {
+                    slug,
+                    table,
+                    revision,
+                } => {
+                    let query = format!("from {table}");
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/db/query"),
+                            Some(serde_json::json!({
+                                "query": query,
+                                "revision": revision,
+                                "allow_write": false,
+                            })),
+                        )
+                        .await?;
+                    let rows = res
+                        .pointer("/result/rows")
+                        .cloned()
+                        .unwrap_or(serde_json::json!([]));
+                    let pretty = serde_json::to_string_pretty(&rows).unwrap_or_default();
+                    print_output(
+                        format,
+                        &serde_json::json!({
+                            "ok": true,
+                            "slug": slug,
+                            "table": table,
+                            "revision": revision,
+                            "rows": rows,
+                        }),
+                        &pretty,
                     );
                 }
             }
@@ -2372,6 +2788,15 @@ fn scaffold_init_template(
             )?;
         }
     }
+    let agents_md = format!(
+        "# {slug} — Cercis Apps Agent Guide\n\n\
+         - Run `cercis docs --contract` before modifying manifests, migrations, CDN paths, or auth flows.\n\
+         - Build & deploy to an isolated CoW preview: `cercis deploy --dir .`\n\
+         - Verify HTML CDN URLs before push: `cercis cdn check {slug} --dir .`\n\
+         - Replay `tests/*.cirru` against isolated CoW preview: `cercis verify {slug} --revision <seq> --dir .`\n\
+         - Live troubleshooting: `cercis doctor {slug}` and `cercis trace {slug} /api/health`\n"
+    );
+    write_one("AGENTS.md", &agents_md, &mut created)?;
     Ok(created)
 }
 
@@ -3050,4 +3475,433 @@ fn guess_cli_content_type(path: &Path) -> &'static str {
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+fn render_embedded_docs(contract: bool, unid: bool, auth: bool, cdn: bool) -> String {
+    let show_all = contract || (!unid && !auth && !cdn);
+    let mut sections = Vec::new();
+    if show_all {
+        sections.push(
+            "# Cercis Apps Compact Agent Contract (`cercis docs --contract`)\n\
+             \n\
+             ## Lifecycle\n\
+             1. `cercis deploy --dir .` -> builds frontend (`VITE_BASE_URL` auto-injected), checks `dist/*.html` CDN URLs, pushes assets to `/cercis/<slug>/`, deploys WASI + incremental `migrations/*.unid` onto an isolated CoW preview (`rev<seq>--<slug>`).\n\
+             2. `cercis verify <slug> --revision <seq> --dir .` -> replays `tests/*.cirru` against isolated CoW DB.\n\
+             3. `cercis promote <slug> <seq>` -> atomic CoW pre-backup + incremental prod migration + switch traffic.\n\
+             4. `cercis rollback <slug>` (code) | `cercis db snapshots/restore <slug>` (data) | `cercis rev prune <slug> --keep 3`.\n\
+             \n\
+             ## Troubleshooting\n\
+             - `cercis doctor <slug> [--revision <seq>]` -> 7-point live check (domain, HTML/CDN asset HEAD, `/api/health`, `/_cercis/auth/ui`, DB tables, recent errors).\n\
+             - `cercis trace <slug> <path> [--method GET] [--revision <seq>] [--data '...'] [--app-token cercis_u_...]` -> sends traced request (`x-cercis-request-id`) and automatically fetches matching server WASI stderr/error.\n\
+             - `cercis logs <slug> --request-id <id>` / `cercis errors <slug> --request-id <id>`."
+                .to_owned(),
+        );
+    }
+    if show_all || unid {
+        sections.push(
+            "## UnionID Query & Migration Syntax (`--unid`)\n\
+             - DDL (in ordered `migrations/001_init.unid`): `type Note =\\n  id int\\n  title text\\ntable notes Note\\n  key id`\n\
+             - Read: `from notes | filter id == $id | sort -id | take 20`\n\
+             - Insert: `insert notes $row` (parameterized record)\n\
+             - Update: `update notes | filter id == $id | set { title = $title }`\n\
+             - Delete: `delete notes | filter id == $id` (unfiltered `delete` and `drop table` are blocked by default unless `--allow-destructive`)\n\
+             - CLI inspection: `cercis db tables <slug>`, `cercis db query <slug> \"from notes\"` (read-only by default; `--write` Owner/Admin only), `cercis db export <slug> <table>`."
+                .to_owned(),
+        );
+    }
+    if show_all || auth {
+        sections.push(
+            "## Per-App Auth & Managed File Uploads (`--auth`)\n\
+             - Endpoints on app domain: `POST /_cercis/auth/{register,login,logout,change-password,qr/issue}`, `GET /_cercis/auth/{me,ui,qr/claim}`.\n\
+             - Token: `Bearer cercis_u_...` (isolated per app DB `_cercis_auth_users` / `_cercis_auth_sessions`; platform PATs are rejected).\n\
+             - Trusted WASI headers injected by gateway: `x-cercis-user-id`, `x-cercis-user-name`, `x-cercis-user-role`, `x-cercis-request-id`.\n\
+             - Owner CLI user management (works even when `allow_signup: false`): `cercis auth create-user|reset-password|set-role|delete-user <slug>`.\n\
+             - Managed user file upload presign: `POST /_cercis/files/presign` (`{filename, content_type?, size?}` <= 20 MiB) -> returns COS `PUT` `upload_url` & `cdn_url` under `/cercis/<slug>/uploads/<user_id>/...`."
+                .to_owned(),
+        );
+    }
+    if show_all || cdn {
+        sections.push(
+            "## Global COS / CDN Frontend Assets (`--cdn`)\n\
+             - Every app's static assets live under `/cercis/<slug>/...` on the global COS bucket & CDN (`cercis cdn guide <slug>`).\n\
+             - `cercis.cirru` recommended `:frontend-cmd`: `\"|calcit calcit.cirru --entry web js && npx vite build --base=${VITE_BASE_URL:-/}\"`.\n\
+             - Local `dist/index.html` must reference `https://<cdn>/cercis/<slug>/...`; run `cercis cdn check <slug>` to validate before deploying."
+                .to_owned(),
+        );
+    }
+    sections.join("\n\n")
+}
+
+async fn resolve_target_endpoint(
+    auth: &ResolvedAuth,
+    slug: &str,
+    revision: Option<u64>,
+) -> Result<(String, String, Option<String>, serde_json::Value), String> {
+    let app_info = auth
+        .api_json(reqwest::Method::GET, &format!("/api/v1/apps/{slug}"), None)
+        .await?;
+    let health = auth
+        .api_json(reqwest::Method::GET, "/api/v1/health", None)
+        .await?;
+    let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
+    let virtual_host = match revision {
+        Some(seq) => format!("rev{seq}--{slug}.{base_domain}"),
+        None => format!("{slug}.{base_domain}"),
+    };
+    let is_local_server =
+        auth.server_url.contains("127.0.0.1") || auth.server_url.contains("localhost");
+    let (target_base_url, vhost_hdr) = if is_local_server {
+        (auth.server_url.clone(), Some(virtual_host.clone()))
+    } else {
+        let scheme = if auth.server_url.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        (format!("{scheme}://{virtual_host}"), None)
+    };
+    Ok((target_base_url, virtual_host, vhost_hdr, app_info))
+}
+
+async fn run_app_doctor(
+    auth: &ResolvedAuth,
+    slug: &str,
+    revision: Option<u64>,
+) -> Result<(serde_json::Value, String), String> {
+    let (target_base_url, virtual_host, vhost_hdr, app_info) =
+        resolve_target_endpoint(auth, slug, revision).await?;
+    let active_rev = app_info
+        .pointer("/app/active_revision_seq")
+        .and_then(serde_json::Value::as_u64);
+    let auth_mode = app_info
+        .pointer("/app/auth_mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("none")
+        .to_owned();
+
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    let mut lines: Vec<String> = vec![format!("Cercis Doctor: {slug} ({virtual_host})")];
+    let mut all_ok = true;
+
+    let mut push_check = |name: &str, ok: bool, detail: String| {
+        if !ok {
+            all_ok = false;
+        }
+        let icon = if ok { "✓" } else { "✗" };
+        lines.push(format!("  {icon} {name:<18} {detail}"));
+        checks.push(serde_json::json!({
+            "check": name,
+            "ok": ok,
+            "detail": detail,
+        }));
+    };
+
+    // 1. Revision target presence
+    let target_ok = revision.is_some() || active_rev.is_some();
+    push_check(
+        "revision",
+        target_ok,
+        match (revision, active_rev) {
+            (Some(seq), _) => format!("preview r{seq}"),
+            (None, Some(seq)) => format!("production active=r{seq}"),
+            (None, None) => {
+                "no active production revision (pass --revision <seq> or run `cercis promote`)"
+                    .into()
+            }
+        },
+    );
+
+    let send_get = |full_url: String, with_vhost: bool| {
+        let mut req = auth.http.get(&full_url);
+        if with_vhost && let Some(vh) = &vhost_hdr {
+            req = req.header("x-cercis-host", vh);
+        }
+        req
+    };
+
+    // 2. Live homepage HTML & 3. Live CDN Asset HEAD probe
+    let mut cdn_urls: Vec<String> = Vec::new();
+    let t0 = Instant::now();
+    match send_get(format!("{target_base_url}/"), true).send().await {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let served_rev = resp
+                .headers()
+                .get("x-cercis-revision")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_owned();
+            let body = resp.text().await.unwrap_or_default();
+            let ms = t0.elapsed().as_millis();
+            push_check(
+                "homepage",
+                (200..400).contains(&st),
+                format!("HTTP {st} ({served_rev}, {ms}ms, {} bytes)", body.len()),
+            );
+            for marker in ["src=\"https://", "href=\"https://"] {
+                let mut rest = body.as_str();
+                while let Some(idx) = rest.find(marker) {
+                    let after = &rest[idx + marker.len() - 8..];
+                    if let Some(end) = after.find('"') {
+                        let candidate = &after[..end];
+                        if (candidate.ends_with(".js")
+                            || candidate.ends_with(".mjs")
+                            || candidate.ends_with(".css"))
+                            && !cdn_urls.contains(&candidate.to_owned())
+                        {
+                            cdn_urls.push(candidate.to_owned());
+                        }
+                        rest = &after[end..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => push_check("homepage", false, format!("request failed: {e}")),
+    }
+
+    if !cdn_urls.is_empty() {
+        let mut cdn_ok_cnt = 0usize;
+        let mut cdn_errs = Vec::new();
+        for u in cdn_urls.iter().take(8) {
+            match auth.http.head(u).send().await {
+                Ok(r) if r.status().is_success() => cdn_ok_cnt += 1,
+                Ok(r) => cdn_errs.push(format!("{u} -> HTTP {}", r.status().as_u16())),
+                Err(e) => cdn_errs.push(format!("{u} -> {e}")),
+            }
+        }
+        push_check(
+            "cdn_assets",
+            cdn_errs.is_empty(),
+            if cdn_errs.is_empty() {
+                format!(
+                    "{cdn_ok_cnt}/{} asset(s) reachable (HTTP 200)",
+                    cdn_urls.len()
+                )
+            } else {
+                cdn_errs.join("; ")
+            },
+        );
+    }
+
+    // 4. Live WASI /api/health probe
+    let t1 = Instant::now();
+    match send_get(format!("{target_base_url}/api/health"), true)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let req_id = resp
+                .headers()
+                .get("x-cercis-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_owned();
+            let ms = t1.elapsed().as_millis();
+            push_check(
+                "wasi_health",
+                st == 200,
+                format!("HTTP {st} ({ms}ms, req={req_id})"),
+            );
+        }
+        Err(e) => push_check("wasi_health", false, format!("request failed: {e}")),
+    }
+
+    // 5. Auth UI probe when enabled
+    if auth_mode == "cercis_users" {
+        match send_get(format!("{target_base_url}/_cercis/auth/ui"), true)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                push_check("app_auth", st == 200, format!("/_cercis/auth/ui HTTP {st}"));
+            }
+            Err(e) => push_check("app_auth", false, format!("auth ui probe failed: {e}")),
+        }
+    }
+
+    // 6. UnionID DB tables check
+    let db_url = match revision {
+        Some(seq) => format!("/api/v1/apps/{slug}/db/tables?revision={seq}"),
+        None => format!("/api/v1/apps/{slug}/db/tables"),
+    };
+    match auth.api_json(reqwest::Method::GET, &db_url, None).await {
+        Ok(db_res) => {
+            let db_name = db_res["db_name"].as_str().unwrap_or("-");
+            let cnt = db_res["tables"].as_array().map_or(0, Vec::len);
+            push_check("database", true, format!("{db_name} ({cnt} user table(s))"));
+        }
+        Err(e) => push_check("database", false, e),
+    }
+
+    // 7. Recent errors check
+    let err_res = auth
+        .api_json(
+            reqwest::Method::GET,
+            &format!("/api/v1/apps/{slug}/errors?limit=5"),
+            None,
+        )
+        .await
+        .ok();
+    let recent_errors = err_res
+        .as_ref()
+        .and_then(|v| v["errors"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    push_check(
+        "recent_errors",
+        recent_errors.is_empty(),
+        if recent_errors.is_empty() {
+            "0 recent error(s)".into()
+        } else {
+            format!(
+                "{} recent error(s) (run `cercis errors {slug}`)",
+                recent_errors.len()
+            )
+        },
+    );
+
+    let report = serde_json::json!({
+        "ok": all_ok,
+        "slug": slug,
+        "target_host": virtual_host,
+        "revision": revision,
+        "checks": checks,
+        "recent_errors": recent_errors,
+    });
+    Ok((report, lines.join("\n")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_app_trace(
+    auth: &ResolvedAuth,
+    slug: &str,
+    path: &str,
+    method: &str,
+    revision: Option<u64>,
+    data: Option<&str>,
+    extra_headers: &[String],
+    app_token: Option<&str>,
+) -> Result<(serde_json::Value, String), String> {
+    let (target_base_url, virtual_host, vhost_hdr, _) =
+        resolve_target_endpoint(auth, slug, revision).await?;
+    let clean_path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let http_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|e| format!("invalid HTTP method '{method}': {e}"))?;
+    let trace_id = format!(
+        "trc_{}",
+        &sha256_hex(format!("{slug}:{clean_path}:{}", cercis_core::now_ms()).as_bytes())[..12]
+    );
+
+    let url = format!("{target_base_url}{clean_path}");
+    let mut req = auth
+        .http
+        .request(http_method.clone(), &url)
+        .header("x-cercis-request-id", &trace_id);
+    if let Some(vh) = &vhost_hdr {
+        req = req.header("x-cercis-host", vh);
+    }
+    if let Some(tok) = app_token {
+        req = req.bearer_auth(tok);
+    }
+    for raw_h in extra_headers {
+        if let Some((k, v)) = raw_h.split_once(':') {
+            req = req.header(k.trim(), v.trim());
+        }
+    }
+    if let Some(body) = data {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_owned());
+    }
+
+    let started = Instant::now();
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("trace request failed: {e}"))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let served_rev = resp
+        .headers()
+        .get("x-cercis-revision")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_owned();
+    let resp_req_id = resp
+        .headers()
+        .get("x-cercis-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&trace_id)
+        .to_owned();
+    let body_text = resp.text().await.unwrap_or_default();
+    let body_preview: String = body_text.chars().take(600).collect();
+
+    let logs_res = auth
+        .api_json(
+            reqwest::Method::GET,
+            &format!("/api/v1/apps/{slug}/logs?request_id={resp_req_id}&limit=5"),
+            None,
+        )
+        .await
+        .ok();
+    let errs_res = auth
+        .api_json(
+            reqwest::Method::GET,
+            &format!("/api/v1/apps/{slug}/errors?request_id={resp_req_id}&limit=5"),
+            None,
+        )
+        .await
+        .ok();
+    let matched_logs = logs_res
+        .as_ref()
+        .and_then(|v| v["logs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let matched_errors = errs_res
+        .as_ref()
+        .and_then(|v| v["errors"].as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut summary = format!(
+        "TRACE {} {virtual_host}{clean_path} -> HTTP {status} ({served_rev}, {elapsed_ms}ms, req={resp_req_id})\n  body: {body_preview}",
+        http_method
+    );
+    for l in &matched_logs {
+        let stderr = l["stderr"].as_str().unwrap_or("").trim();
+        let dur = l["duration_ms"].as_u64().unwrap_or(0);
+        summary.push_str(&format!("\n  wasi_log: duration={dur}ms"));
+        if !stderr.is_empty() {
+            summary.push_str(&format!(" stderr={stderr}"));
+        }
+    }
+    for e in &matched_errors {
+        let src = e["source"].as_str().unwrap_or("-");
+        let msg = e["message"].as_str().unwrap_or("").trim();
+        summary.push_str(&format!("\n  error[{src}]: {msg}"));
+    }
+
+    let report = serde_json::json!({
+        "ok": (200..400).contains(&status),
+        "slug": slug,
+        "target_host": virtual_host,
+        "method": http_method.as_str(),
+        "path": clean_path,
+        "status": status,
+        "served_revision": served_rev,
+        "request_id": resp_req_id,
+        "latency_ms": elapsed_ms,
+        "body_preview": body_preview,
+        "runtime_logs": matched_logs,
+        "errors": matched_errors,
+    });
+    Ok((report, summary))
 }

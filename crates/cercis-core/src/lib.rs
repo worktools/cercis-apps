@@ -532,6 +532,8 @@ pub struct AuditLogRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppRuntimeLogEntry {
     pub timestamp_ms: i64,
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub revision_seq: u64,
     pub method: String,
     pub path: String,
@@ -544,6 +546,8 @@ pub struct AppRuntimeLogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppErrorLogEntry {
     pub timestamp_ms: i64,
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub app_slug: String,
     pub revision_seq: u64,
     /// `"wasi_5xx"`, `"wasi_trap"`, `"wasi_timeout"`, or `"client_js"`.

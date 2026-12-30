@@ -181,6 +181,24 @@ cercis logs notes --revision 4 --limit 30
 cercis rev list notes
 cercis rev pin notes 4
 cercis rev delete notes 3
+cercis rev prune notes --keep 3
+
+# 单应用 CoW 数据库快照、导出与毫秒级时间点回退（恢复前自动留一份安全快照）
+cercis db snapshot-create notes --label before-release
+cercis db snapshots notes
+cercis db export notes notes
+cercis db restore notes <snapshot_name>
+
+# 轻量实时排障（7 项全链路体检 + 带 x-cercis-request-id 的请求追踪与 WASI stderr 关联）
+cercis doctor notes
+cercis doctor notes --revision 6
+cercis trace notes /api/health
+cercis trace notes /api/notes --app-token cercis_u_...
+cercis logs notes --request-id <req_id>
+
+# 内嵌离线开发/Agent 契约速查（含 UnionID 语法、鉴权与 CDN 规范）
+cercis docs --contract
+cercis docs --unid
 ```
 
 ## 8. 前端静态资源 COS / CDN（`/cercis/<slug>/`）授权直传与路径预检

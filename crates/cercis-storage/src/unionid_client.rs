@@ -643,6 +643,89 @@ impl UnionIdClient {
             .await;
         Ok(())
     }
+
+    pub async fn cercis_auth_update_user_password(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        user_id: &str,
+        new_password_hash: &str,
+    ) -> Result<()> {
+        self.ensure_cercis_auth_tables(db_token, req_prefix).await?;
+        let params = serde_json::json!({
+            "uid": { "type": "text", "value": user_id },
+            "phc": { "type": "text", "value": new_password_hash },
+        });
+        self.execute_query_with_params(
+            db_token,
+            &format!("{req_prefix}-auth-user-pass"),
+            "update _cercis_auth_users | filter id == $uid | set { password_hash = $phc }",
+            Some(params),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cercis_auth_update_user_role(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        user_id: &str,
+        new_role: &str,
+    ) -> Result<()> {
+        self.ensure_cercis_auth_tables(db_token, req_prefix).await?;
+        let params = serde_json::json!({
+            "uid": { "type": "text", "value": user_id },
+            "r": { "type": "text", "value": new_role },
+        });
+        self.execute_query_with_params(
+            db_token,
+            &format!("{req_prefix}-auth-user-role"),
+            "update _cercis_auth_users | filter id == $uid | set { role = $r }",
+            Some(params),
+        )
+        .await?;
+        let _ = self
+            .execute_query_with_params(
+                db_token,
+                &format!("{req_prefix}-auth-sess-role"),
+                "update _cercis_auth_sessions | filter user_id == $uid | set { role = $r }",
+                Some(serde_json::json!({
+                    "uid": { "type": "text", "value": user_id },
+                    "r": { "type": "text", "value": new_role },
+                })),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn cercis_auth_delete_user(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        user_id: &str,
+    ) -> Result<()> {
+        self.ensure_cercis_auth_tables(db_token, req_prefix).await?;
+        let params = serde_json::json!({
+            "uid": { "type": "text", "value": user_id },
+        });
+        let _ = self
+            .execute_query_with_params(
+                db_token,
+                &format!("{req_prefix}-auth-user-sess-del"),
+                "delete _cercis_auth_sessions | filter user_id == $uid",
+                Some(params.clone()),
+            )
+            .await;
+        self.execute_query_with_params(
+            db_token,
+            &format!("{req_prefix}-auth-user-del"),
+            "delete _cercis_auth_users | filter id == $uid",
+            Some(params),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 fn extract_unid_i64(row: &serde_json::Value, field: &str) -> Option<i64> {

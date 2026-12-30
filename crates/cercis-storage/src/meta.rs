@@ -740,6 +740,20 @@ impl PlatformMetaStore {
         Ok(())
     }
 
+    pub fn delete_revision(&self, app_id: u64, seq: u64) -> Result<bool> {
+        let txn = self.db.begin_write().map_err(map_txn_err)?;
+        let removed = {
+            let mut table = txn.open_table(REVISIONS_TABLE).map_err(map_storage_err)?;
+            let rkey = revision_key(app_id, seq);
+            table
+                .remove(rkey.as_str())
+                .map_err(map_storage_err)?
+                .is_some()
+        };
+        txn.commit().map_err(map_commit_err)?;
+        Ok(removed)
+    }
+
     pub fn get_revision(&self, app_id: u64, seq: u64) -> Result<Option<RevisionRecord>> {
         let txn = self.db.begin_read().map_err(map_txn_err)?;
         let table = txn.open_table(REVISIONS_TABLE).map_err(map_storage_err)?;
@@ -941,6 +955,7 @@ impl PlatformMetaStore {
         &self,
         app_slug: &str,
         revision_seq: Option<u64>,
+        request_id: Option<&str>,
         limit: usize,
     ) -> Vec<AppRuntimeLogEntry> {
         let map = self
@@ -953,6 +968,7 @@ impl PlatformMetaStore {
         ring.iter()
             .rev()
             .filter(|e| revision_seq.is_none_or(|seq| e.revision_seq == seq))
+            .filter(|e| request_id.is_none_or(|rid| e.request_id.as_deref() == Some(rid)))
             .take(limit.min(MAX_RUNTIME_LOGS_PER_APP))
             .cloned()
             .collect()
@@ -969,7 +985,12 @@ impl PlatformMetaStore {
         ring.push_back(entry);
     }
 
-    pub fn list_error_logs(&self, app_slug: Option<&str>, limit: usize) -> Vec<AppErrorLogEntry> {
+    pub fn list_error_logs(
+        &self,
+        app_slug: Option<&str>,
+        request_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<AppErrorLogEntry> {
         let ring = self
             .error_logs
             .lock()
@@ -977,6 +998,7 @@ impl PlatformMetaStore {
         ring.iter()
             .rev()
             .filter(|e| app_slug.is_none_or(|slug| e.app_slug == slug))
+            .filter(|e| request_id.is_none_or(|rid| e.request_id.as_deref() == Some(rid)))
             .take(limit.min(500))
             .cloned()
             .collect()

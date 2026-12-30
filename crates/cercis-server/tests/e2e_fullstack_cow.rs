@@ -922,6 +922,45 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     assert_eq!(push_cached["uploaded_count"], 0);
     assert_eq!(push_cached["cached_count"], 2);
 
+    // 6g. Managed end-user file upload presign (`POST /_cercis/files/presign`) -> real PUT to Mock COS under `cercis/portal/uploads/public/...`!
+    let file_presign: serde_json::Value = http
+        .post(format!("{server_url}/_cercis/files/presign"))
+        .header("x-cercis-host", "portal.apps.test.local")
+        .json(&serde_json::json!({
+            "filename": "note photo.png",
+            "content_type": "image/png",
+            "size": 128,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file_presign["ok"], true, "file_presign: {file_presign}");
+    let up_key = file_presign["object_key"].as_str().unwrap().to_owned();
+    assert!(up_key.starts_with("cercis/portal/uploads/public/"));
+    assert!(up_key.ends_with("note_photo.png"));
+    let put_file_res = http
+        .put(file_presign["upload_url"].as_str().unwrap())
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(vec![0x89, b'P', b'N', b'G'])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_file_res.status(), StatusCode::OK);
+    assert!(cos_objects.lock().unwrap().contains_key(&up_key));
+
+    // 6h. `cercis rev prune portal --keep 1` prunes old unpinned revisions cleanly, and `cercis docs --contract` works offline!
+    let prune_res = run_cli(&["rev", "prune", "portal", "--keep", "1"]);
+    assert_eq!(prune_res["ok"], true);
+    assert_eq!(prune_res["pruned_count"], 1);
+
+    let docs_res = run_cli(&["docs", "--contract"]);
+    assert_eq!(docs_res["ok"], true);
+    assert!(docs_res["docs"].as_str().unwrap().contains("cercis doctor"));
+    assert!(fs_dir.join("AGENTS.md").is_file());
+
     let _ = state_ref.run_gc_pass().await.unwrap();
 }
 
@@ -1657,6 +1696,129 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
                     .contains("simulated uncaught frontend failure")
         }),
         "expected client_js error in cercis errors output: {errs_json}"
+    );
+
+    // 9. Verify `cercis auth` owner user management + `/_cercis/auth/change-password`!
+    let created_u = run_real_cli(&[
+        "auth",
+        "create-user",
+        "notes",
+        "--username",
+        "invited_bob",
+        "--password",
+        "bob-init-pass-123",
+        "--email",
+        "bob@example.com",
+        "--role",
+        "member",
+    ]);
+    assert_eq!(created_u["ok"], true);
+    let role_up = run_real_cli(&[
+        "auth",
+        "set-role",
+        "notes",
+        "invited_bob",
+        "--role",
+        "admin",
+    ]);
+    assert_eq!(role_up["role"], "admin");
+    let reset_pw = run_real_cli(&[
+        "auth",
+        "reset-password",
+        "notes",
+        "invited_bob",
+        "--password",
+        "bob-reset-pass-456",
+    ]);
+    assert_eq!(reset_pw["password_updated"], true);
+
+    // Login with reset password -> self-service change-password -> verify new password works!
+    let bob_login: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/login"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .json(&serde_json::json!({
+            "username": "invited_bob",
+            "password": "bob-reset-pass-456",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_login["ok"], true, "bob_login: {bob_login}");
+    assert_eq!(bob_login["user"]["role"], "admin");
+    let bob_tok = bob_login["token"].as_str().unwrap().to_owned();
+
+    let chg_pw: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/change-password"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({
+            "current_password": "bob-reset-pass-456",
+            "new_password": "bob-self-new-789",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chg_pw["ok"], true, "chg_pw: {chg_pw}");
+
+    let del_bob = run_real_cli(&["auth", "delete-user", "notes", "invited_bob"]);
+    assert_eq!(del_bob["ok"], true);
+
+    // 10. Verify per-app CoW DB snapshot, export, and zero-downtime point-in-time restore!
+    let snap_create = run_real_cli(&["db", "snapshot-create", "notes", "--label", "before_test"]);
+    assert_eq!(snap_create["ok"], true);
+    let snap_name = snap_create["snapshot_name"].as_str().unwrap().to_owned();
+    let snaps_list = run_real_cli(&["db", "snapshots", "notes"]);
+    assert!(
+        snaps_list["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == snap_name)
+    );
+    let exported = run_real_cli(&["db", "export", "notes", "notes"]);
+    assert_eq!(exported["rows"].as_array().unwrap().len(), 1);
+
+    let restored = run_real_cli(&["db", "restore", "notes", &snap_name]);
+    assert_eq!(restored["ok"], true);
+    assert_eq!(restored["restored_from"], snap_name);
+
+    // 11. Verify lightweight troubleshooting: `cercis doctor notes` and `cercis trace notes /api/health`!
+    let doc_json = run_real_cli(&["doctor", "notes"]);
+    assert!(
+        doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "wasi_health" && c["ok"] == true),
+        "expected wasi_health ok in doctor output: {doc_json}"
+    );
+    assert!(
+        doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "database" && c["ok"] == true)
+    );
+
+    let trace_json = run_real_cli(&["trace", "notes", "/api/health"]);
+    assert_eq!(trace_json["ok"], true);
+    assert_eq!(trace_json["status"], 200);
+    assert!(
+        trace_json["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("trc_")
+    );
+    assert_eq!(
+        trace_json["runtime_logs"].as_array().unwrap().len(),
+        1,
+        "expected matched WASI runtime log by x-cercis-request-id: {trace_json}"
     );
 
     let _ = unionid_child.kill();

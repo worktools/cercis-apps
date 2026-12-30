@@ -125,6 +125,12 @@ struct AppLoginReq {
     password: String,
 }
 
+#[derive(Deserialize)]
+struct AppChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
 /// Handle `/_cercis/auth/{register,login,me,logout,ui,qr/issue,qr/claim}` on a tenant host.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_cercis_app_auth(
@@ -317,6 +323,70 @@ pub async fn serve_cercis_app_auth(
                     .await;
             }
             Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        (&Method::POST, "change-password") => {
+            let Some(raw_tok) = extract_app_bearer_token(&headers) else {
+                return error_response(CercisError::unauthorized("missing cercis_u_ bearer token"));
+            };
+            let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return error_response(CercisError::bad_request(format!("read body: {e}")));
+                }
+            };
+            let payload: AppChangePasswordReq = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    return error_response(CercisError::bad_request(format!("invalid JSON: {e}")));
+                }
+            };
+            if payload.new_password.len() < 8 {
+                return error_response(CercisError::bad_request(
+                    "new_password must be at least 8 characters",
+                ));
+            }
+            let token_hmac = state.sealer.hash_app_user_token(app.id, &raw_tok);
+            let sess = match state
+                .unionid
+                .cercis_auth_lookup_session(db_token, &req_prefix, &token_hmac)
+                .await
+            {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    return error_response(CercisError::unauthorized("invalid or expired session"));
+                }
+                Err(e) => return error_response(e),
+            };
+            let users = match state
+                .unionid
+                .cercis_auth_list_users(db_token, &req_prefix)
+                .await
+            {
+                Ok(u) => u,
+                Err(e) => return error_response(e),
+            };
+            let Some(user) = users.into_iter().find(|u| u.id == sess.user_id) else {
+                return error_response(CercisError::not_found("user account not found"));
+            };
+            if !verify_password(&payload.current_password, &user.password_hash) {
+                return error_response(CercisError::unauthorized("current password is incorrect"));
+            }
+            let new_phc = match hash_password(&payload.new_password) {
+                Ok(p) => p,
+                Err(e) => return error_response(e),
+            };
+            if let Err(e) = state
+                .unionid
+                .cercis_auth_update_user_password(db_token, &req_prefix, &user.id, &new_phc)
+                .await
+            {
+                return error_response(e);
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "username": user.username,
+            }))
+            .into_response()
         }
         (&Method::POST, "qr/issue") => {
             let Some(raw_tok) = extract_app_bearer_token(&headers) else {

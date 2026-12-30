@@ -108,6 +108,48 @@ curl -X POST https://notes.apps.topix.im/_cercis/auth/logout \
   -H "Authorization: Bearer cercis_u_..."
 ```
 
+### 终端用户自助改密：`POST /_cercis/auth/change-password`
+
+```json
+// Request（带 Authorization: Bearer cercis_u_...）
+{
+  "current_password": "old-password-123",
+  "new_password": "new-password-456"
+}
+```
+
+### 私有应用终端用户命令行管理（关闭公开注册时同样可用）
+
+```bash
+cercis auth users notes
+cercis auth create-user notes --username bob --password strong-pass --role member
+cercis auth set-role notes bob --role admin
+cercis auth reset-password notes bob --password new-strong-pass
+cercis auth delete-user notes bob
+```
+
+### 托管终端用户附件直传：`POST /_cercis/files/presign`
+
+复用全局 COS（`/cercis/<slug>/uploads/<user_id>/...`）与当前 `/_cercis/auth` 会话，前端无需后端签名代码即可直传最大 20 MiB 的图片或附件：
+
+```json
+// Request（开启鉴权的应用需带 Authorization: Bearer cercis_u_...）
+{
+  "filename": "screenshot.png",
+  "content_type": "image/png",
+  "size": 102400
+}
+
+// Response (HTTP 200) -> 前端直接 HTTP PUT 到 upload_url，业务库保存 cdn_url
+{
+  "ok": true,
+  "object_key": "cercis/notes/uploads/u_.../1798...-screenshot.png",
+  "upload_url": "https://tiye-cn-1306748783.cos.ap-shanghai.myqcloud.com/...",
+  "cdn_url": "https://cos-sh.tiye.me/cercis/notes/uploads/u_.../1798...-screenshot.png",
+  "method": "PUT"
+}
+```
+
 ### 开箱即用托管登录页与手机扫码免密接力：`GET /_cercis/auth/ui?next=/`
 
 如果前端不想自己实现登录表单，直接跳转 `/_cercis/auth/ui?next=/`：
