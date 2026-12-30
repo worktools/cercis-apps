@@ -279,8 +279,11 @@ dependencies = [
 name = "cercis-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
+ "bytes",
  "cercis-core",
+ "cercis-runtime",
  "cirru_edn",
  "clap",
  "clap_complete",

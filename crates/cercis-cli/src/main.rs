@@ -3,6 +3,8 @@
 //! snapshot packaging & deployment, CoW preview verification, and `--format json`
 //! output for local AI coding agents.
 
+mod dev_server;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -374,6 +376,37 @@ enum Commands {
         #[command(subcommand)]
         command: TemplateCommand,
     },
+    /// Manage and manually trigger scheduled WASI HTTP tasks (`:schedules` in cercis.cirru).
+    Cron {
+        #[command(subcommand)]
+        command: CronCommand,
+    },
+    /// Start a local full-stack dev gateway (local UnionID + hot-reloading WASI 0.2 + mock auth + Vite HMR proxy).
+    Dev {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Local HTTP port to listen on.
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+        /// Mock username injected as `x-cercis-user-name` and `/_cercis/auth/me`.
+        #[arg(long, default_value = "dev")]
+        dev_user: String,
+        /// Mock role injected as `x-cercis-user-role`.
+        #[arg(long, default_value = "admin")]
+        dev_role: String,
+        /// Do not spawn `npx vite`; serve static `dist/` directly.
+        #[arg(long)]
+        skip_frontend: bool,
+        /// Do not run `:wasm-cmd` automatically when `:wasm-file` is missing.
+        #[arg(long)]
+        skip_build: bool,
+        /// Run without spawning local `unionid`.
+        #[arg(long)]
+        no_db: bool,
+        /// Extra environment variables passed to WASI (`KEY=VALUE`, repeatable).
+        #[arg(long = "env")]
+        env_pairs: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -657,6 +690,25 @@ enum TemplateCommand {
         /// Write safe updates and update `.cercis-template.cirru` to the latest template version.
         #[arg(long)]
         apply: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CronCommand {
+    /// List configured schedules and their last run status for an application.
+    List { slug: String },
+    /// Sync `:schedules` from `cercis.cirru` / `cercis.toml` to the server without redeploying code.
+    Sync {
+        slug: Option<String>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Manually trigger a scheduled WASI task immediately (against production or a CoW preview `--revision`).
+    Run {
+        slug: String,
+        name: String,
+        #[arg(long)]
+        revision: Option<u64>,
     },
 }
 
@@ -1501,21 +1553,32 @@ async fn run(cli: Cli) -> Result<(), String> {
                 None
             };
 
+            let mut deploy_body = serde_json::json!({
+                "summary": summary,
+                "frontend_tar_gz_b64": frontend_b64,
+                "cdn_assets": cdn_assets,
+                "wasm_b64": wasm_b64,
+                "migration_source": migration_source,
+                "migrations": ordered_migrations,
+                "promote": promote,
+                "allow_destructive": allow_destructive,
+                "ttl_hours": ttl_hours,
+            });
+            if let Some(m) = &manifest
+                && !m.schedules.is_empty()
+                && let Some(obj) = deploy_body.as_object_mut()
+            {
+                obj.insert(
+                    "schedules".into(),
+                    serde_json::to_value(&m.schedules).unwrap_or_default(),
+                );
+            }
+
             let mut res = auth
                 .api_json(
                     reqwest::Method::POST,
                     &format!("/api/v1/apps/{app_slug}/revisions"),
-                    Some(serde_json::json!({
-                        "summary": summary,
-                        "frontend_tar_gz_b64": frontend_b64,
-                        "cdn_assets": cdn_assets,
-                        "wasm_b64": wasm_b64,
-                        "migration_source": migration_source,
-                        "migrations": ordered_migrations,
-                        "promote": promote,
-                        "allow_destructive": allow_destructive,
-                        "ttl_hours": ttl_hours,
-                    })),
+                    Some(deploy_body),
                 )
                 .await?;
 
@@ -2592,6 +2655,112 @@ async fn run(cli: Cli) -> Result<(), String> {
                 print_output(format, &report, &human);
             }
         },
+
+        Commands::Cron { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                CronCommand::List { slug } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::GET,
+                            &format!("/api/v1/apps/{slug}/schedules"),
+                            None,
+                        )
+                        .await?;
+                    let mut lines = Vec::new();
+                    if let Some(arr) = res["schedules"].as_array() {
+                        for s in arr {
+                            let name = s["name"].as_str().unwrap_or("-");
+                            let secs = s["every_secs"].as_u64().unwrap_or(0);
+                            let path = s["path"].as_str().unwrap_or("-");
+                            let enabled = s["enabled"].as_bool().unwrap_or(true);
+                            let last_st = s["last_status"]
+                                .as_u64()
+                                .map_or_else(|| "never".into(), |c| format!("HTTP {c}"));
+                            lines.push(format!(
+                                "{name:<20} every={secs}s enabled={enabled:<5} {path:<28} last={last_st}"
+                            ));
+                        }
+                    }
+                    print_output(
+                        format,
+                        &res,
+                        &if lines.is_empty() {
+                            "no schedules configured".into()
+                        } else {
+                            lines.join("\n")
+                        },
+                    );
+                }
+                CronCommand::Sync { slug, dir } => {
+                    let (_, manifest) = CercisManifest::load_from_dir(dir)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("no cercis.cirru or cercis.toml found in directory")?;
+                    let app_slug = slug.clone().unwrap_or_else(|| manifest.app.slug.clone());
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::PUT,
+                            &format!("/api/v1/apps/{app_slug}/schedules"),
+                            Some(serde_json::json!({ "schedules": manifest.schedules })),
+                        )
+                        .await?;
+                    let cnt = res["schedules"].as_array().map_or(0, Vec::len);
+                    print_output(
+                        format,
+                        &res,
+                        &format!("synced {cnt} schedule(s) on '{app_slug}'"),
+                    );
+                }
+                CronCommand::Run {
+                    slug,
+                    name,
+                    revision,
+                } => {
+                    let url = match revision {
+                        Some(seq) => {
+                            format!("/api/v1/apps/{slug}/schedules/{name}/run?revision={seq}")
+                        }
+                        None => format!("/api/v1/apps/{slug}/schedules/{name}/run"),
+                    };
+                    let res = auth.api_json(reqwest::Method::POST, &url, None).await?;
+                    let st = res["status"].as_u64().unwrap_or(0);
+                    let ms = res["duration_ms"].as_u64().unwrap_or(0);
+                    let rid = res["request_id"].as_str().unwrap_or("-");
+                    let rev = res["revision_seq"].as_u64().unwrap_or(0);
+                    let body = res["body_preview"].as_str().unwrap_or("");
+                    print_output(
+                        format,
+                        &res,
+                        &format!(
+                            "CRON {slug}/{name} (r{rev}) -> HTTP {st} ({ms}ms, req={rid})\n  body: {body}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        Commands::Dev {
+            dir,
+            port,
+            dev_user,
+            dev_role,
+            skip_frontend,
+            skip_build,
+            no_db,
+            env_pairs,
+        } => {
+            dev_server::run_dev_server(dev_server::DevOptions {
+                dir: dir.clone(),
+                port: *port,
+                dev_user: dev_user.clone(),
+                dev_role: dev_role.clone(),
+                skip_frontend: *skip_frontend,
+                skip_build: *skip_build,
+                no_db: *no_db,
+                env_pairs: env_pairs.clone(),
+            })
+            .await?;
+        }
     }
     Ok(())
 }
@@ -2625,6 +2794,7 @@ fn build_template_manifest(slug: &str, template: InitTemplateArg) -> CercisManif
                 protect_api: AppApiProtect::Optional,
             },
             runtime: ManifestRuntimeSection::default(),
+            schedules: Vec::new(),
         },
         InitTemplateArg::Minimal | InitTemplateArg::CalcitFullstack => CercisManifest {
             app: ManifestAppSection {
@@ -2665,6 +2835,7 @@ fn build_template_manifest(slug: &str, template: InitTemplateArg) -> CercisManif
                 },
             },
             runtime: ManifestRuntimeSection::default(),
+            schedules: Vec::new(),
         },
     }
 }
@@ -4082,8 +4253,9 @@ fn render_embedded_docs(contract: bool, unid: bool, auth: bool, cdn: bool) -> St
              ## Lifecycle\n\
              1. `cercis deploy --dir . --verify` -> builds frontend (`VITE_BASE_URL` auto-injected), checks `dist/*.html` CDN URLs, pushes assets to `/cercis/<slug>/`, deploys WASI + incremental `migrations/*.unid` onto an isolated CoW preview (`rev<seq>--<slug>`), and replays `tests/*.cirru` automatically.\n\
              2. `cercis promote <slug> <seq>` -> atomic CoW pre-backup + incremental prod migration + switch traffic.\n\
-             3. `cercis open [slug] [--revision <seq>]` | `cercis completions zsh` | `cercis template status|upgrade --dir .`.\n\
-             4. `cercis rollback <slug>` (code) | `cercis db snapshots/restore <slug>` (data) | `cercis rev prune <slug> --keep 3`.\n\
+             3. `cercis dev --dir .` (local UnionID + hot-reloading WASI 0.2 + mock auth + Vite proxy) | `cercis cron list|sync|run <slug>` (`:schedules` periodic WASI triggers).\n\
+             4. `cercis open [slug] [--revision <seq>]` | `cercis completions zsh` | `cercis template status|upgrade --dir .`.\n\
+             5. `cercis rollback <slug>` (code) | `cercis db snapshots/restore <slug>` (data) | `cercis rev prune <slug> --keep 3`.\n\
              \n\
              ## Troubleshooting\n\
              - `cercis doctor <slug> [--revision <seq>]` -> 7-point live check (domain, HTML/CDN asset HEAD, `/api/health`, `/_cercis/auth/ui`, DB tables, recent errors).\n\

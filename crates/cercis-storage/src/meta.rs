@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use cercis_core::{
     ApiTokenRecord, AppApiProtect, AppAuthMode, AppErrorLogEntry, AppMemberRecord, AppMemberRole,
-    AppRecord, AppRuntimeLogEntry, ApprovalRequestRecord, ApprovalStatus, AuditLogRecord,
-    CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, Result, RevisionRecord,
-    RevisionStatus, UserRecord, UserRole, now_ms,
+    AppRecord, AppRuntimeLogEntry, AppSchedule, ApprovalRequestRecord, ApprovalStatus,
+    AuditLogRecord, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, Result,
+    RevisionRecord, RevisionStatus, UserRecord, UserRole, now_ms,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::Serialize;
@@ -521,6 +521,7 @@ impl PlatformMetaStore {
             auth_mode,
             auth_allow_signup,
             auth_protect_api,
+            schedules: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -573,6 +574,78 @@ impl PlatformMetaStore {
         }
         txn.commit().map_err(map_commit_err)?;
         Ok(app)
+    }
+
+    /// Replace an app's schedule definitions while preserving `last_run_at_ms` / `last_status` / `last_error`
+    /// for schedules with matching names.
+    pub fn update_app_schedules(
+        &self,
+        app_id: u64,
+        mut incoming: Vec<AppSchedule>,
+    ) -> Result<AppRecord> {
+        let txn = self.db.begin_write().map_err(map_txn_err)?;
+        let updated = {
+            let mut table = txn.open_table(APPS_TABLE).map_err(map_storage_err)?;
+            let mut app = table
+                .get(app_id)
+                .map_err(map_storage_err)?
+                .map(|v| decode_json::<AppRecord>(v.value()))
+                .transpose()?
+                .ok_or_else(|| CercisError::not_found(format!("unknown app id {app_id}")))?;
+            let prev_by_name: BTreeMap<String, AppSchedule> = app
+                .schedules
+                .iter()
+                .map(|s| (s.name.clone(), s.clone()))
+                .collect();
+            for sched in &mut incoming {
+                if let Some(prev) = prev_by_name.get(&sched.name) {
+                    sched.last_run_at_ms = prev.last_run_at_ms;
+                    sched.last_status = prev.last_status;
+                    sched.last_error = prev.last_error.clone();
+                }
+            }
+            app.schedules = incoming;
+            app.updated_at_ms = now_ms();
+            let encoded = encode_json(&app)?;
+            table
+                .insert(app_id, encoded.as_slice())
+                .map_err(map_storage_err)?;
+            app
+        };
+        txn.commit().map_err(map_commit_err)?;
+        Ok(updated)
+    }
+
+    /// Record the outcome of a scheduled WASI trigger run.
+    pub fn record_schedule_run(
+        &self,
+        app_id: u64,
+        schedule_name: &str,
+        status: Option<u16>,
+        error: Option<String>,
+    ) -> Result<()> {
+        let txn = self.db.begin_write().map_err(map_txn_err)?;
+        {
+            let mut table = txn.open_table(APPS_TABLE).map_err(map_storage_err)?;
+            let existing_opt = table
+                .get(app_id)
+                .map_err(map_storage_err)?
+                .map(|v| decode_json::<AppRecord>(v.value()))
+                .transpose()?;
+            if let Some(mut app) = existing_opt
+                && let Some(sched) = app.schedules.iter_mut().find(|s| s.name == schedule_name)
+            {
+                sched.last_run_at_ms = Some(now_ms());
+                sched.last_status = status;
+                sched.last_error = error;
+                let encoded = encode_json(&app)?;
+                table
+                    .insert(app_id, encoded.as_slice())
+                    .map_err(map_storage_err)?;
+            }
+        }
+        txn.commit().map_err(map_commit_err)?;
+        Ok(())
     }
 
     pub fn delete_app_metadata(&self, app_id: u64) -> Result<Vec<RevisionRecord>> {

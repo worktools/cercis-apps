@@ -9,8 +9,11 @@ name = "cercis"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 base64.workspace = true
+bytes.workspace = true
 cercis-core = { path = "../cercis-core" }
+cercis-runtime = { path = "../cercis-runtime" }
 cirru_edn.workspace = true
 clap.workspace = true
 clap_complete.workspace = true

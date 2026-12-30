@@ -349,8 +349,85 @@ pub struct AppRecord {
     pub auth_allow_signup: bool,
     #[serde(default)]
     pub auth_protect_api: AppApiProtect,
+    /// Periodic WASI HTTP trigger schedules synced from `cercis.cirru` or `/api/v1/apps/{slug}/schedules`.
+    #[serde(default)]
+    pub schedules: Vec<AppSchedule>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// A lightweight periodic HTTP trigger for an app's active WASI component (scale-to-zero friendly).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppSchedule {
+    pub name: String,
+    /// Interval in seconds (minimum 30s; parsed from e.g. `"5m"`, `"1h"`, `"24h"` or integer seconds).
+    pub every_secs: u64,
+    /// Target path invoked on the WASI component (defaults to `/_cercis/cron/<name>`).
+    pub path: String,
+    /// HTTP method (`POST` by default).
+    #[serde(default = "default_cron_method")]
+    pub method: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_status: Option<u16>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+fn default_cron_method() -> String {
+    "POST".to_owned()
+}
+
+/// Parse a human interval string such as `"30s"`, `"5m"`, `"1h"`, `"24h"`, `"7d"` into seconds.
+pub fn parse_interval_secs(raw: &str) -> Result<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(CercisError::bad_request(
+            "schedule interval cannot be empty",
+        ));
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('s') {
+        (n, 1_u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600_u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86400_u64)
+    } else {
+        (s.as_str(), 1_u64)
+    };
+    let n: u64 = num_str.parse().map_err(|_| {
+        CercisError::bad_request(format!(
+            "invalid schedule interval '{raw}': use e.g. '60s', '5m', '1h', '24h'"
+        ))
+    })?;
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| CercisError::bad_request("schedule interval overflow"))?;
+    if secs < 30 {
+        return Err(CercisError::bad_request(format!(
+            "schedule interval '{raw}' ({secs}s) is too frequent; minimum is 30s"
+        )));
+    }
+    Ok(secs)
+}
+
+pub fn validate_schedule_name(name: &str) -> Result<()> {
+    let n = name.trim();
+    if !(1..=48).contains(&n.len())
+        || !n
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(CercisError::bad_request(format!(
+            "invalid schedule name '{name}': use 1..=48 lowercase alphanumeric, '-' or '_'"
+        )));
+    }
+    Ok(())
 }
 
 fn default_true_bool() -> bool {
@@ -609,6 +686,78 @@ pub struct CercisManifest {
     pub auth: ManifestAuthSection,
     #[serde(default)]
     pub runtime: ManifestRuntimeSection,
+    #[serde(default)]
+    pub schedules: Vec<ManifestScheduleEntry>,
+}
+
+/// Declarative schedule entry in `cercis.cirru` (`:schedules`) or `cercis.toml` (`[[schedules]]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestScheduleEntry {
+    pub name: String,
+    /// Human interval string (e.g. `"5m"`, `"1h"`, `"24h"`).
+    #[serde(default)]
+    pub every: Option<String>,
+    /// Explicit interval in seconds (>= 30).
+    #[serde(default)]
+    pub every_secs: Option<u64>,
+    /// Optional path (defaults to `/_cercis/cron/<name>`).
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_cron_method")]
+    pub method: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+impl ManifestScheduleEntry {
+    pub fn to_app_schedule(&self) -> Result<AppSchedule> {
+        validate_schedule_name(&self.name)?;
+        let secs = match (&self.every, self.every_secs) {
+            (Some(s), _) => parse_interval_secs(s)?,
+            (None, Some(n)) => {
+                if n < 30 {
+                    return Err(CercisError::bad_request(format!(
+                        "schedule '{}' every_secs={n} is below minimum 30s",
+                        self.name
+                    )));
+                }
+                n
+            }
+            (None, None) => {
+                return Err(CercisError::bad_request(format!(
+                    "schedule '{}' requires :every (e.g. |1h) or :every-secs",
+                    self.name
+                )));
+            }
+        };
+        let path = self
+            .path
+            .clone()
+            .unwrap_or_else(|| format!("/_cercis/cron/{}", self.name));
+        if !path.starts_with('/') {
+            return Err(CercisError::bad_request(format!(
+                "schedule '{}' path '{}' must start with '/'",
+                self.name, path
+            )));
+        }
+        let method = self.method.trim().to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Err(CercisError::bad_request(format!(
+                "schedule '{}' has invalid HTTP method '{}'",
+                self.name, self.method
+            )));
+        }
+        Ok(AppSchedule {
+            name: self.name.clone(),
+            every_secs: secs,
+            path,
+            method,
+            enabled: self.enabled,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -800,12 +949,70 @@ impl CercisManifest {
             ManifestRuntimeSection::default()
         };
 
+        let schedules = if let Some(scheds) = edn_map_get(&root, &["schedules"]) {
+            match scheds {
+                Edn::List(list) => {
+                    let mut out = Vec::with_capacity(list.len());
+                    for item in list.iter() {
+                        let name = edn_opt_string(item, &["name"])?.ok_or_else(|| {
+                            CercisError::bad_request("invalid cercis.cirru: schedule missing :name")
+                        })?;
+                        let every = edn_opt_string(item, &["every"])?;
+                        let every_secs = match edn_map_get(item, &["every-secs", "every_secs"]) {
+                            Some(Edn::Number(n)) if *n >= 1.0 && n.fract() == 0.0 => {
+                                Some(*n as u64)
+                            }
+                            Some(Edn::Nil) | None => None,
+                            Some(other) => {
+                                return Err(CercisError::bad_request(format!(
+                                    "invalid cercis.cirru: :every-secs must be a positive integer, got {other}"
+                                )));
+                            }
+                        };
+                        let path = edn_opt_string(item, &["path"])?;
+                        let method = edn_opt_string_or_tag(item, &["method"])?
+                            .unwrap_or_else(default_cron_method);
+                        let enabled = match edn_map_get(item, &["enabled"]) {
+                            None | Some(Edn::Nil) => true,
+                            Some(Edn::Bool(b)) => *b,
+                            Some(other) => {
+                                return Err(CercisError::bad_request(format!(
+                                    "invalid cercis.cirru: schedule :enabled expects bool, got {other}"
+                                )));
+                            }
+                        };
+                        let entry = ManifestScheduleEntry {
+                            name,
+                            every,
+                            every_secs,
+                            path,
+                            method,
+                            enabled,
+                        };
+                        // Validate upfront so invalid schedules fail fast on load.
+                        let _ = entry.to_app_schedule()?;
+                        out.push(entry);
+                    }
+                    out
+                }
+                Edn::Nil => Vec::new(),
+                other => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :schedules expects a list, got {other}"
+                    )));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             app,
             build,
             test,
             auth,
             runtime,
+            schedules,
         })
     }
 
@@ -886,13 +1093,39 @@ impl CercisManifest {
             ),
         ];
 
-        let root = Edn::map_from_iter([
+        let mut root_entries = vec![
             (Edn::tag("app"), Edn::map_from_iter(app_entries)),
             (Edn::tag("build"), Edn::map_from_iter(build_entries)),
             (Edn::tag("test"), Edn::map_from_iter(test_entries)),
             (Edn::tag("auth"), Edn::map_from_iter(auth_entries)),
             (Edn::tag("runtime"), Edn::map_from_iter(runtime_entries)),
-        ]);
+        ];
+        if !self.schedules.is_empty() {
+            let sched_list: Vec<Edn> = self
+                .schedules
+                .iter()
+                .map(|s| {
+                    let mut m = vec![(Edn::tag("name"), Edn::str(s.name.as_str()))];
+                    if let Some(ev) = &s.every {
+                        m.push((Edn::tag("every"), Edn::str(ev.as_str())));
+                    } else if let Some(secs) = s.every_secs {
+                        m.push((Edn::tag("every-secs"), Edn::Number(secs as f64)));
+                    }
+                    if let Some(p) = &s.path {
+                        m.push((Edn::tag("path"), Edn::str(p.as_str())));
+                    }
+                    if !s.method.eq_ignore_ascii_case("POST") {
+                        m.push((Edn::tag("method"), Edn::str(s.method.as_str())));
+                    }
+                    if !s.enabled {
+                        m.push((Edn::tag("enabled"), Edn::Bool(false)));
+                    }
+                    Edn::map_from_iter(m)
+                })
+                .collect();
+            root_entries.push((Edn::tag("schedules"), Edn::List(sched_list.into())));
+        }
+        let root = Edn::map_from_iter(root_entries);
 
         cirru_edn::format(&root, true)
             .map_err(|err| CercisError::internal(format!("format cercis.cirru: {err}")))
@@ -1257,5 +1490,41 @@ mod tests {
         assert_eq!(path2, cirru_path);
         assert_eq!(m2.app.slug, "notes");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn schedules_interval_and_cirru_manifest_round_trip() {
+        assert_eq!(parse_interval_secs("30s").unwrap(), 30);
+        assert_eq!(parse_interval_secs("5m").unwrap(), 300);
+        assert_eq!(parse_interval_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_interval_secs("24h").unwrap(), 86400);
+        assert_eq!(parse_interval_secs("2d").unwrap(), 172800);
+        assert!(parse_interval_secs("10s").is_err());
+
+        let src = r#"
+{}
+  :app $ {} (:slug |cron-demo)
+  :schedules $ []
+    {} (:name |daily-cleanup)
+      :every |24h
+    {} (:name |ping)
+      :every |5m
+      :path |/api/health
+      :method |GET
+"#;
+        let parsed = CercisManifest::parse_cirru_edn(src).unwrap();
+        assert_eq!(parsed.schedules.len(), 2);
+        let s0 = parsed.schedules[0].to_app_schedule().unwrap();
+        assert_eq!(s0.every_secs, 86400);
+        assert_eq!(s0.path, "/_cercis/cron/daily-cleanup");
+        assert_eq!(s0.method, "POST");
+        let s1 = parsed.schedules[1].to_app_schedule().unwrap();
+        assert_eq!(s1.every_secs, 300);
+        assert_eq!(s1.path, "/api/health");
+        assert_eq!(s1.method, "GET");
+
+        let formatted = parsed.to_cirru_edn().unwrap();
+        let reparsed = CercisManifest::parse_cirru_edn(&formatted).unwrap();
+        assert_eq!(reparsed.schedules.len(), 2);
     }
 }

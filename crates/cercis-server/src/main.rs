@@ -135,6 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let gc_handle = state.spawn_gc_worker(Arc::clone(&shutdown));
+    let cron_handle = state.spawn_cron_worker(Arc::clone(&shutdown));
     let app = build_router(Arc::clone(&state));
 
     println!(
@@ -152,5 +153,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     shutdown.store(true, Ordering::Release);
     gc_handle.abort();
+    cron_handle.abort();
     Ok(())
 }

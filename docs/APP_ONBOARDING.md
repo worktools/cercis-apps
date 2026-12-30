@@ -211,7 +211,27 @@ cercis template list
 cercis template status --dir .
 cercis template upgrade --dir .          # dry-run 预览
 cercis template upgrade --dir . --apply  # 仅升级未改动的脚手架与缺失文件
+
+# 本地零配置全栈联调（自动拉起本地 UnionID + 热重载 WASI 0.2 + 模拟鉴权 + Vite 代理）
+cercis dev --dir .
+cercis dev --dir . --port 8788 --dev-user alice --dev-role admin
+
+# 应用级定时任务（在 cercis.cirru 中声明 :schedules，按间隔触发 WASI /_cercis/cron/<name>）
+cercis cron list notes
+cercis cron sync --dir .
+cercis cron run notes daily-cleanup --revision 7
 ```
+
+在 `cercis.cirru` 中声明定时任务示例（最小间隔 `30s`，支持 `s` / `m` / `h` / `d`）：
+
+```cirru
+:schedules $ []
+  {} (:name |daily-cleanup)
+    :every |24h
+    :path |/_cercis/cron/daily-cleanup
+```
+
+平台定时触发时会自动注入可信请求头 `x-cercis-cron-name`、`x-cercis-user-role: system` 与 `x-cercis-request-id: cron_...`，外网直接访问 `/_cercis/cron/*` 会被网关拦截返回 `403`。
 
 ## 8. 前端静态资源 COS / CDN（`/cercis/<slug>/`）授权直传与路径预检
 

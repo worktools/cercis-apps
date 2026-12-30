@@ -24,11 +24,12 @@ use base64::{
 };
 use cercis_core::{
     AppApiProtect, AppAuthMode, AppErrorLogEntry, AppMemberRole, AppRecord, AppRuntimeLogEntry,
-    ApprovalStatus, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, CosCdnConfig,
-    HostRoute, MigrationScript, Result, RevisionDbMode, RevisionRecord, RevisionStatus,
-    SecretSealer, ServerFileConfig, UserRecord, UserRole, classify_host_with_consoles,
-    generate_api_token, generate_cli_device_codes, hash_password, is_read_only_unid_query, now_ms,
-    rewrite_html_cdn_assets, sanitize_relative_asset_path, sha256_hex, verify_password,
+    AppSchedule, ApprovalStatus, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord,
+    CosCdnConfig, HostRoute, ManifestScheduleEntry, MigrationScript, Result, RevisionDbMode,
+    RevisionRecord, RevisionStatus, SecretSealer, ServerFileConfig, UserRecord, UserRole,
+    classify_host_with_consoles, generate_api_token, generate_cli_device_codes, hash_password,
+    is_read_only_unid_query, now_ms, rewrite_html_cdn_assets, sanitize_relative_asset_path,
+    sha256_hex, verify_password,
 };
 use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
 use cercis_storage::{
@@ -259,6 +260,223 @@ impl ServerState {
             }
         })
     }
+
+    /// Invoke a single scheduled WASI HTTP trigger against `rev` (bypassing external auth while
+    /// injecting trusted `x-cercis-cron-name` and `x-cercis-user-role: system` headers).
+    pub async fn run_schedule_once(
+        &self,
+        app: &AppRecord,
+        rev: &RevisionRecord,
+        sched: &AppSchedule,
+        is_production: bool,
+    ) -> Result<serde_json::Value> {
+        let wasm_sha256 = rev.wasm_sha256.clone().ok_or_else(|| {
+            CercisError::bad_request(format!(
+                "revision r{} of '{}' has no WASI backend component",
+                rev.seq, app.slug
+            ))
+        })?;
+        let sealed_db_tok = if is_production || rev.db_token_enc.is_empty() {
+            &app.prod_db_token_enc
+        } else {
+            &rev.db_token_enc
+        };
+        let db_token = self.sealer.open(sealed_db_tok)?;
+        let mut extra_env = BTreeMap::new();
+        for (k, sealed_v) in &app.env_vars_enc {
+            if let Ok(v) = self.sealer.open(sealed_v) {
+                extra_env.insert(k.clone(), v);
+            }
+        }
+        let request_id = format!("cron_{}", &generate_short_request_id()[4..]);
+        let method = Method::from_bytes(sched.method.as_bytes()).unwrap_or(Method::POST);
+        let uri: Uri = sched
+            .path
+            .parse()
+            .map_err(|e| CercisError::bad_request(format!("invalid schedule path: {e}")))?;
+        let mut headers = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            headers.insert("x-cercis-request-id", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&sched.name) {
+            headers.insert("x-cercis-cron-name", v);
+        }
+        headers.insert("x-cercis-user-id", HeaderValue::from_static("system"));
+        headers.insert(
+            "x-cercis-user-name",
+            HeaderValue::from_static("cercis-cron"),
+        );
+        headers.insert("x-cercis-user-role", HeaderValue::from_static("system"));
+
+        let host_authority = if is_production {
+            format!("{}.{}", app.slug, self.config.base_domain)
+        } else {
+            format!("rev{}--{}.{}", rev.seq, app.slug, self.config.base_domain)
+        };
+        let blobs = Arc::clone(&self.blobs);
+        let wasm_digest_for_loader = wasm_sha256.clone();
+        let invoke_res = self
+            .runtime
+            .invoke_http(
+                WasiInvocationContext {
+                    app_slug: app.slug.clone(),
+                    revision_seq: rev.seq,
+                    is_production,
+                    wasm_sha256,
+                    db_token,
+                    allowed_egress_origins: app.allowed_egress_origins.clone(),
+                    extra_env,
+                },
+                WasiHttpInput {
+                    method: method.clone(),
+                    uri,
+                    host_authority,
+                    is_https: self.config.public_scheme == "https",
+                    headers,
+                    body: Bytes::new(),
+                },
+                move || blobs.get_wasm(&wasm_digest_for_loader),
+            )
+            .await;
+
+        match invoke_res {
+            Ok(out) => {
+                let status_u16 = out.status.as_u16();
+                let body_preview: String = String::from_utf8_lossy(&out.body)
+                    .chars()
+                    .take(400)
+                    .collect();
+                let err_msg = if status_u16 >= 500 || !out.stderr.trim().is_empty() {
+                    let msg = if !out.stderr.trim().is_empty() {
+                        out.stderr.trim().chars().take(400).collect::<String>()
+                    } else {
+                        body_preview.clone()
+                    };
+                    self.meta.push_error_log(AppErrorLogEntry {
+                        timestamp_ms: now_ms(),
+                        request_id: Some(request_id.clone()),
+                        app_slug: app.slug.clone(),
+                        revision_seq: rev.seq,
+                        source: "cron_wasi".to_owned(),
+                        method: method.to_string(),
+                        path: sched.path.clone(),
+                        status: status_u16,
+                        message: msg.clone(),
+                    });
+                    Some(msg)
+                } else {
+                    None
+                };
+                self.meta.push_runtime_log(
+                    &app.slug,
+                    AppRuntimeLogEntry {
+                        timestamp_ms: now_ms(),
+                        request_id: Some(request_id.clone()),
+                        revision_seq: rev.seq,
+                        method: method.to_string(),
+                        path: sched.path.clone(),
+                        status: status_u16,
+                        duration_ms: out.duration_ms,
+                        stderr: out.stderr.clone(),
+                    },
+                );
+                if is_production {
+                    let _ = self.meta.record_schedule_run(
+                        app.id,
+                        &sched.name,
+                        Some(status_u16),
+                        err_msg,
+                    );
+                }
+                Ok(serde_json::json!({
+                    "ok": (200..400).contains(&status_u16),
+                    "app": app.slug,
+                    "schedule": sched.name,
+                    "path": sched.path,
+                    "method": method.as_str(),
+                    "revision_seq": rev.seq,
+                    "is_production": is_production,
+                    "request_id": request_id,
+                    "status": status_u16,
+                    "duration_ms": out.duration_ms,
+                    "body_preview": body_preview,
+                    "stderr": out.stderr,
+                }))
+            }
+            Err(err) => {
+                let code_u16 = if err.code == "E_TIMEOUT" { 504 } else { 502 };
+                self.meta.push_error_log(AppErrorLogEntry {
+                    timestamp_ms: now_ms(),
+                    request_id: Some(request_id.clone()),
+                    app_slug: app.slug.clone(),
+                    revision_seq: rev.seq,
+                    source: "cron_trap".to_owned(),
+                    method: method.to_string(),
+                    path: sched.path.clone(),
+                    status: code_u16,
+                    message: err.message.chars().take(400).collect(),
+                });
+                if is_production {
+                    let _ = self.meta.record_schedule_run(
+                        app.id,
+                        &sched.name,
+                        Some(code_u16),
+                        Some(err.message.clone()),
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Scan all apps and execute any enabled production schedules whose interval has elapsed.
+    pub async fn run_due_schedules_pass(&self) -> Result<usize> {
+        let now = now_ms();
+        let apps = self.meta.list_all_apps()?;
+        let mut ran = 0_usize;
+        for app in apps {
+            let Some(active_seq) = app.active_revision_seq else {
+                continue;
+            };
+            let due: Vec<AppSchedule> = app
+                .schedules
+                .iter()
+                .filter(|s| {
+                    s.enabled
+                        && s.last_run_at_ms
+                            .is_none_or(|last| now - last >= (s.every_secs as i64) * 1000)
+                })
+                .cloned()
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            let Ok(Some(rev)) = self.meta.get_revision(app.id, active_seq) else {
+                continue;
+            };
+            for sched in due {
+                let _ = self.run_schedule_once(&app, &rev, &sched, true).await;
+                ran += 1;
+            }
+        }
+        Ok(ran)
+    }
+
+    pub fn spawn_cron_worker(
+        self: &Arc<Self>,
+        shutdown: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = state.run_due_schedules_pass().await;
+            }
+        })
+    }
 }
 
 /// Build the unified single-port HTTP router serving both `apps.<domain>` (control plane + console)
@@ -323,6 +541,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/apps/{slug}/rollback", post(api_rollback_app))
         .route("/api/v1/apps/{slug}/logs", get(api_app_logs))
         .route("/api/v1/apps/{slug}/errors", get(api_app_errors))
+        .route(
+            "/api/v1/apps/{slug}/schedules",
+            get(api_list_app_schedules).put(api_put_app_schedules),
+        )
+        .route(
+            "/api/v1/apps/{slug}/schedules/{name}/run",
+            post(api_run_app_schedule),
+        )
         .route("/api/v1/apps/{slug}/db/tables", get(api_app_db_tables))
         .route("/api/v1/apps/{slug}/db/query", post(api_app_db_query))
         .route(
@@ -995,6 +1221,7 @@ fn serialize_app_view(state: &ServerState, app: &AppRecord) -> serde_json::Value
         "auth_mode": app.auth_mode,
         "auth_allow_signup": app.auth_allow_signup,
         "auth_protect_api": app.auth_protect_api,
+        "schedules": app.schedules,
         "created_at_ms": app.created_at_ms,
         "updated_at_ms": app.updated_at_ms,
     })
@@ -1445,6 +1672,9 @@ pub struct DeployRevisionRequest {
     pub allow_destructive: bool,
     #[serde(default = "default_preview_ttl_hours")]
     pub ttl_hours: u64,
+    /// Optional declarative schedule definitions synced from `cercis.cirru` (`:schedules`).
+    #[serde(default)]
+    pub schedules: Option<Vec<ManifestScheduleEntry>>,
 }
 
 fn default_true() -> bool {
@@ -1687,6 +1917,17 @@ async fn api_deploy_revision(
         }
     };
     let _ = state.sync_unionid_tokens_file();
+
+    if let Some(sched_entries) = &req.schedules {
+        let mut parsed = Vec::with_capacity(sched_entries.len());
+        for entry in sched_entries {
+            match entry.to_app_schedule() {
+                Ok(s) => parsed.push(s),
+                Err(e) => return error_response(e),
+            }
+        }
+        let _ = state.meta.update_app_schedules(app.id, parsed);
+    }
 
     let _ = state.meta.append_audit_log(
         user.id,
@@ -3457,6 +3698,13 @@ async fn serve_tenant_request(
         .map(str::to_owned)
         .unwrap_or_else(generate_short_request_id);
 
+    // Block external HTTP access to `/_cercis/cron/*` (reserved for trusted platform scheduler).
+    if path.starts_with("/_cercis/cron/") {
+        return error_response(CercisError::forbidden(
+            "/_cercis/cron/* is reserved for internal Cercis scheduled triggers; use `cercis cron run` to trigger manually",
+        ));
+    }
+
     // Built-in end-user attachment presign (`POST /_cercis/files/presign`) backed by global COS `/cercis/<slug>/uploads/<user_id>/...`.
     if method == Method::POST && path == "/_cercis/files/presign" {
         return handle_tenant_file_presign(state, &app, &rev, sealed_db_tok, req).await;
@@ -3937,6 +4185,128 @@ fn sanitize_single_segment(raw: &str) -> String {
         "file".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[derive(Deserialize)]
+struct PutSchedulesReq {
+    schedules: Vec<ManifestScheduleEntry>,
+}
+
+#[derive(Deserialize)]
+struct RunScheduleQuery {
+    #[serde(default)]
+    revision: Option<u64>,
+}
+
+async fn api_list_app_schedules(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, _) = require_app_role(&state, &slug, &user)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "slug": app.slug,
+            "schedules": app.schedules,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_put_app_schedules(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<PutSchedulesReq>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let (app, role) = require_app_role(&state, &slug, &user)?;
+        if !role.can_deploy() {
+            return Err(CercisError::forbidden(
+                "Maintainer or Owner role required to update schedules",
+            ));
+        }
+        let mut parsed = Vec::with_capacity(req.schedules.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &req.schedules {
+            let s = entry.to_app_schedule()?;
+            if !seen.insert(s.name.clone()) {
+                return Err(CercisError::bad_request(format!(
+                    "duplicate schedule name '{}'",
+                    s.name
+                )));
+            }
+            parsed.push(s);
+        }
+        let updated = state.meta.update_app_schedules(app.id, parsed)?;
+        let _ = state.meta.append_audit_log(
+            user.id,
+            Some(&app.slug),
+            "app.schedules.update",
+            &app.slug,
+            format!("count={}", updated.schedules.len()),
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "slug": updated.slug,
+            "schedules": updated.schedules,
+        }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_run_app_schedule(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath((slug, name)): AxumPath<(String, String)>,
+    Query(q): Query<RunScheduleQuery>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if !role.can_deploy() {
+        return error_response(CercisError::forbidden(
+            "Maintainer or Owner role required to trigger schedules",
+        ));
+    }
+    let Some(sched) = app.schedules.iter().find(|s| s.name == name).cloned() else {
+        return error_response(CercisError::not_found(format!(
+            "schedule '{name}' not found on app '{slug}'"
+        )));
+    };
+    let is_production = q.revision.is_none();
+    let target_seq = match q.revision.or(app.active_revision_seq) {
+        Some(seq) => seq,
+        None => {
+            return error_response(CercisError::bad_request(format!(
+                "app '{slug}' has no active production revision; pass ?revision=<seq> to test on a CoW preview"
+            )));
+        }
+    };
+    let rev = match state.meta.get_revision(app.id, target_seq) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(CercisError::not_found(format!(
+                "revision r{target_seq} of '{slug}' does not exist"
+            )));
+        }
+        Err(e) => return error_response(e),
+    };
+    match state
+        .run_schedule_once(&app, &rev, &sched, is_production)
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => error_response(e),
     }
 }
 

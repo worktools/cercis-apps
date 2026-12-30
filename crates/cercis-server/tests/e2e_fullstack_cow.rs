@@ -1962,6 +1962,112 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
             .contains("cercis docs --contract")
     );
 
+    // 14. Verify WASI Scheduled Tasks (`/_cercis/cron/*` external block + `cercis cron list|run`)!
+    let ext_cron = http
+        .post(format!("{cercis_url}/_cercis/cron/health_ping"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ext_cron.status(),
+        StatusCode::FORBIDDEN,
+        "external callers must be blocked from /_cercis/cron/*"
+    );
+
+    let put_sched: serde_json::Value = http
+        .put(format!("{cercis_url}/api/v1/apps/notes/schedules"))
+        .bearer_auth(&platform_pat)
+        .json(&serde_json::json!({
+            "schedules": [{
+                "name": "health_ping",
+                "every": "1h",
+                "path": "/api/health",
+                "method": "GET",
+                "enabled": true,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_sched["ok"], true, "put_sched: {put_sched}");
+
+    let cron_list = run_real_cli(&["cron", "list", "notes"]);
+    assert_eq!(cron_list["ok"], true);
+    assert_eq!(cron_list["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(cron_list["schedules"][0]["every_secs"], 3600);
+
+    let cron_run = run_real_cli(&["cron", "run", "notes", "health_ping"]);
+    assert_eq!(cron_run["ok"], true, "cron_run: {cron_run}");
+    assert_eq!(cron_run["status"], 200);
+    assert!(
+        cron_run["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("cron_")
+    );
+
+    // Confirm `last_status = 200` was persisted on the schedule record!
+    let cron_list_after = run_real_cli(&["cron", "list", "notes"]);
+    assert_eq!(cron_list_after["schedules"][0]["last_status"], 200);
+
+    // 15. Verify `cercis dev` local full-stack gateway (mock auth + local WASI `/api/health`)!
+    let dev_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut dev_child = Command::new(&cli_bin)
+        .args([
+            "dev",
+            "--dir",
+            example_dir.to_str().unwrap(),
+            "--port",
+            &dev_port.to_string(),
+            "--skip-frontend",
+            "--skip-build",
+            "--no-db",
+            "--dev-user",
+            "localtester",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dev_base = format!("http://127.0.0.1:{dev_port}");
+    let mut dev_ready = false;
+    for _ in 0..40 {
+        if let Ok(r) = http.get(format!("{dev_base}/_cercis/auth/me")).send().await
+            && r.status().is_success()
+        {
+            let body: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["user"]["username"], "localtester");
+            dev_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(dev_ready, "cercis dev failed to start on {dev_base}");
+
+    let dev_health = http
+        .get(format!("{dev_base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev_health.status(), StatusCode::OK);
+    assert_eq!(
+        dev_health
+            .headers()
+            .get("x-cercis-dev")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let _ = dev_child.kill();
+    let _ = dev_child.wait();
+
     let _ = unionid_child.kill();
     let _ = unionid_child.wait();
 }
