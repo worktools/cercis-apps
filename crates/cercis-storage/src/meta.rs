@@ -10,9 +10,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cercis_core::{
-    ApiTokenRecord, AppMemberRecord, AppMemberRole, AppRecord, AppRuntimeLogEntry,
-    ApprovalRequestRecord, ApprovalStatus, AuditLogRecord, CercisError, CliDeviceAuthStatus,
-    CliDeviceSessionRecord, Result, RevisionRecord, RevisionStatus, UserRecord, UserRole, now_ms,
+    ApiTokenRecord, AppApiProtect, AppAuthMode, AppMemberRecord, AppMemberRole, AppRecord,
+    AppRuntimeLogEntry, ApprovalRequestRecord, ApprovalStatus, AuditLogRecord, CercisError,
+    CliDeviceAuthStatus, CliDeviceSessionRecord, Result, RevisionRecord, RevisionStatus,
+    UserRecord, UserRole, now_ms,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::Serialize;
@@ -47,6 +48,9 @@ pub struct NewAppInput<'a> {
     pub api_prefix: String,
     pub require_approval: bool,
     pub require_verified: bool,
+    pub auth_mode: AppAuthMode,
+    pub auth_allow_signup: bool,
+    pub auth_protect_api: AppApiProtect,
 }
 
 impl PlatformMetaStore {
@@ -469,6 +473,9 @@ impl PlatformMetaStore {
             api_prefix,
             require_approval,
             require_verified,
+            auth_mode,
+            auth_allow_signup,
+            auth_protect_api,
         } = input;
         cercis_core::validate_app_slug(slug)?;
         let txn = self.db.begin_write().map_err(map_txn_err)?;
@@ -507,6 +514,9 @@ impl PlatformMetaStore {
             env_vars_enc: BTreeMap::new(),
             require_approval,
             require_verified,
+            auth_mode,
+            auth_allow_signup,
+            auth_protect_api,
             created_at_ms: now,
             updated_at_ms: now,
         };

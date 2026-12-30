@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use cercis_core::{
-    AppMemberRole, BehaviorScenario, CercisManifest, ManifestAppSection, ManifestBuildSection,
-    ManifestRuntimeSection, ManifestTestSection, MigrationScript, eval_behavior_assertion,
-    interpolate_json_value, interpolate_vars, json_partial_match, resolve_json_path,
+    AppApiProtect, AppAuthMode, AppMemberRole, BehaviorScenario, CercisManifest,
+    ManifestAppSection, ManifestAuthSection, ManifestBuildSection, ManifestRuntimeSection,
+    ManifestTestSection, MigrationScript, eval_behavior_assertion, interpolate_json_value,
+    interpolate_vars, json_partial_match, resolve_json_path,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
@@ -32,6 +33,36 @@ enum OutputFormat {
 enum ManifestFormatArg {
     Cirru,
     Toml,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AppAuthModeArg {
+    None,
+    CercisUsers,
+}
+
+impl From<AppAuthModeArg> for AppAuthMode {
+    fn from(value: AppAuthModeArg) -> Self {
+        match value {
+            AppAuthModeArg::None => Self::None,
+            AppAuthModeArg::CercisUsers => Self::CercisUsers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AppApiProtectArg {
+    Optional,
+    Required,
+}
+
+impl From<AppApiProtectArg> for AppApiProtect {
+    fn from(value: AppApiProtectArg) -> Self {
+        match value {
+            AppApiProtectArg::Optional => Self::Optional,
+            AppApiProtectArg::Required => Self::Required,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -241,6 +272,12 @@ enum AppCommand {
         require_approval: bool,
         #[arg(long)]
         require_verified: bool,
+        #[arg(long, value_enum, default_value = "none")]
+        auth_mode: AppAuthModeArg,
+        #[arg(long, value_enum, default_value = "optional")]
+        protect_api: AppApiProtectArg,
+        #[arg(long)]
+        disable_signup: bool,
     },
     Info {
         slug: String,
@@ -780,6 +817,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                             smoke_cmd: None,
                             scenarios_dir: Some("tests".into()),
                         },
+                        auth: ManifestAuthSection::default(),
                         runtime: ManifestRuntimeSection::default(),
                     };
                     (
@@ -857,7 +895,12 @@ allowed_egress_origins = []
                     api_prefix,
                     require_approval,
                     require_verified,
+                    auth_mode,
+                    protect_api,
+                    disable_signup,
                 } => {
+                    let mode_model: AppAuthMode = (*auth_mode).into();
+                    let protect_model: AppApiProtect = (*protect_api).into();
                     let res = auth
                         .api_json(
                             reqwest::Method::POST,
@@ -868,6 +911,9 @@ allowed_egress_origins = []
                                 "api_prefix": api_prefix,
                                 "require_approval": require_approval,
                                 "require_verified": require_verified,
+                                "auth_mode": mode_model,
+                                "auth_allow_signup": !*disable_signup,
+                                "auth_protect_api": protect_model,
                             })),
                         )
                         .await?;
@@ -1051,6 +1097,10 @@ allowed_egress_origins = []
                         .as_ref()
                         .and_then(|m| m.app.name.clone())
                         .unwrap_or_else(|| app_slug.clone());
+                    let auth_cfg = manifest
+                        .as_ref()
+                        .map(|m| m.auth.clone())
+                        .unwrap_or_default();
                     let _ = auth
                         .api_json(
                             reqwest::Method::POST,
@@ -1059,6 +1109,9 @@ allowed_egress_origins = []
                                 "slug": app_slug,
                                 "name": app_name,
                                 "api_prefix": api_prefix,
+                                "auth_mode": auth_cfg.mode,
+                                "auth_allow_signup": auth_cfg.allow_signup,
+                                "auth_protect_api": auth_cfg.protect_api,
                             })),
                         )
                         .await?;

@@ -1000,6 +1000,142 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     );
     assert_eq!(prod_list_after_promote["notes"][0]["title"], "Prod Note 1");
 
+    // 7. Verify per-app isolated `/_cercis/auth/*` backed by `_cercis_auth_users` & `_cercis_auth_sessions`
+    //    inside the app's own UnionID database (isolated from platform admin credentials!).
+    let creds_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&creds_file).unwrap()).unwrap();
+    let platform_pat = creds_raw["profiles"]["default"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let patch_auth: serde_json::Value = http
+        .patch(format!("{cercis_url}/api/v1/apps/notes"))
+        .bearer_auth(&platform_pat)
+        .json(&serde_json::json!({
+            "auth_mode": "cercis_users",
+            "auth_allow_signup": true,
+            "auth_protect_api": "required",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_auth["ok"], true);
+    assert_eq!(patch_auth["app"]["auth_mode"], "cercis_users");
+
+    // 7a. Anonymous `/api/notes` MUST be 401, while `/api/health` stays 200 and `/_cercis/auth/ui` serves HTML.
+    assert_eq!(
+        http.get(format!("{cercis_url}/api/notes"))
+            .header("x-cercis-host", "notes.apps.topix.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{cercis_url}/api/health"))
+            .header("x-cercis-host", "notes.apps.topix.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{cercis_url}/_cercis/auth/ui"))
+            .header("x-cercis-host", "notes.apps.topix.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 7b. Platform admin PAT (`cercis_pat_...`) MUST NOT be accepted on published app endpoints!
+    assert_eq!(
+        http.get(format!("{cercis_url}/api/notes"))
+            .header("x-cercis-host", "notes.apps.topix.test")
+            .bearer_auth(&platform_pat)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 7c. Register end-user via `/_cercis/auth/register` -> returns `cercis_u_...` token.
+    let app_reg: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/register"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .json(&serde_json::json!({
+            "username": "enduser1",
+            "email": "enduser1@example.com",
+            "password": "app-user-pass-123",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_reg["ok"], true, "app_reg: {app_reg}");
+    let app_user_tok = app_reg["token"].as_str().unwrap().to_owned();
+    assert!(app_user_tok.starts_with("cercis_u_"));
+    assert_eq!(app_reg["user"]["role"], "admin");
+
+    // 7d. `/_cercis/auth/me` and `/api/notes` succeed with `cercis_u_...` Bearer token!
+    let app_me: serde_json::Value = http
+        .get(format!("{cercis_url}/_cercis/auth/me"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&app_user_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_me["ok"], true);
+    assert_eq!(app_me["user"]["username"], "enduser1");
+
+    let authed_notes: serde_json::Value = http
+        .get(format!("{cercis_url}/api/notes"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&app_user_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(authed_notes["ok"], true);
+    assert_eq!(authed_notes["notes"].as_array().unwrap().len(), 1);
+
+    // 7e. Logout revokes the `cercis_u_...` token immediately.
+    let logout_resp: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/logout"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&app_user_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp["ok"], true);
+    assert_eq!(
+        http.get(format!("{cercis_url}/api/notes"))
+            .header("x-cercis-host", "notes.apps.topix.test")
+            .bearer_auth(&app_user_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     let _ = unionid_child.kill();
     let _ = unionid_child.wait();
 }

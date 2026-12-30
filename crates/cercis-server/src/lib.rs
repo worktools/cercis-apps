@@ -1,6 +1,8 @@
 //! Single-process Control Plane API + Wildcard Subdomain Data-Plane Gateway
 //! + Background CoW Preview GC for `cercis-apps`.
 
+mod app_auth;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -20,11 +22,11 @@ use base64::{
     engine::general_purpose::URL_SAFE_NO_PAD,
 };
 use cercis_core::{
-    AppMemberRole, AppRecord, AppRuntimeLogEntry, ApprovalStatus, CercisError, CliDeviceAuthStatus,
-    CliDeviceSessionRecord, HostRoute, MigrationScript, Result, RevisionDbMode, RevisionRecord,
-    RevisionStatus, SecretSealer, UserRecord, UserRole, classify_host_with_consoles,
-    generate_api_token, generate_cli_device_codes, hash_password, now_ms, sha256_hex,
-    verify_password,
+    AppApiProtect, AppAuthMode, AppMemberRole, AppRecord, AppRuntimeLogEntry, ApprovalStatus,
+    CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, HostRoute, MigrationScript, Result,
+    RevisionDbMode, RevisionRecord, RevisionStatus, SecretSealer, UserRecord, UserRole,
+    classify_host_with_consoles, generate_api_token, generate_cli_device_codes, hash_password,
+    now_ms, sha256_hex, verify_password,
 };
 use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
 use cercis_storage::{
@@ -888,6 +890,9 @@ fn serialize_app_view(state: &ServerState, app: &AppRecord) -> serde_json::Value
         "env_keys": app.env_vars_enc.keys().cloned().collect::<Vec<_>>(),
         "require_approval": app.require_approval,
         "require_verified": app.require_verified,
+        "auth_mode": app.auth_mode,
+        "auth_allow_signup": app.auth_allow_signup,
+        "auth_protect_api": app.auth_protect_api,
         "created_at_ms": app.created_at_ms,
         "updated_at_ms": app.updated_at_ms,
     })
@@ -942,6 +947,12 @@ struct CreateAppReq {
     require_approval: bool,
     #[serde(default)]
     require_verified: bool,
+    #[serde(default)]
+    auth_mode: AppAuthMode,
+    #[serde(default = "default_true")]
+    auth_allow_signup: bool,
+    #[serde(default)]
+    auth_protect_api: AppApiProtect,
 }
 
 async fn api_create_app(
@@ -982,9 +993,13 @@ async fn api_create_app(
         api_prefix: req.api_prefix.unwrap_or_else(|| "/api/".to_owned()),
         require_approval: req.require_approval,
         require_verified: req.require_verified,
+        auth_mode: req.auth_mode,
+        auth_allow_signup: req.auth_allow_signup,
+        auth_protect_api: req.auth_protect_api,
     });
     match created {
         Ok(app) => {
+            let _ = state.sync_unionid_tokens_file();
             let _ = state.meta.append_audit_log(
                 user.id,
                 Some(&app.slug),
@@ -1055,6 +1070,9 @@ struct PatchAppReq {
     api_prefix: Option<String>,
     require_approval: Option<bool>,
     require_verified: Option<bool>,
+    auth_mode: Option<AppAuthMode>,
+    auth_allow_signup: Option<bool>,
+    auth_protect_api: Option<AppApiProtect>,
 }
 
 async fn api_patch_app(
@@ -1082,6 +1100,15 @@ async fn api_patch_app(
         }
         if let Some(req_ver) = req.require_verified {
             app.require_verified = req_ver;
+        }
+        if let Some(mode) = req.auth_mode {
+            app.auth_mode = mode;
+        }
+        if let Some(allow_signup) = req.auth_allow_signup {
+            app.auth_allow_signup = allow_signup;
+        }
+        if let Some(protect_api) = req.auth_protect_api {
+            app.auth_protect_api = protect_api;
         }
         let updated = state.meta.update_app(app)?;
         Ok(serde_json::json!({
@@ -2118,20 +2145,29 @@ async fn serve_tenant_request(
     let uri: Uri = req.uri().clone();
     let path = uri.path().to_owned();
 
+    // Resolve active DB token for this host (prod DB for active domain, CoW fork for preview).
+    let sealed_db_tok = if is_production || rev.db_token_enc.is_empty() {
+        &app.prod_db_token_enc
+    } else {
+        &rev.db_token_enc
+    };
+
+    // Built-in per-app end-user auth endpoints (`/_cercis/auth/*`) backed by `_cercis_auth_users`
+    // and `_cercis_auth_sessions` inside this app/revision's own UnionID database.
+    if path.starts_with(app_auth::CERCIS_AUTH_PATH_PREFIX) {
+        let db_token = match state.sealer.open(sealed_db_tok) {
+            Ok(t) => t,
+            Err(e) => return error_response(e),
+        };
+        return app_auth::serve_cercis_app_auth(state, &app, &rev, &db_token, &method, &path, req)
+            .await;
+    }
+
     let route_to_wasi = rev.wasm_sha256.is_some()
         && (rev.frontend_sha256.is_none() || path.starts_with(&app.api_prefix));
 
     if route_to_wasi {
         let wasm_sha256 = rev.wasm_sha256.clone().expect("checked is_some");
-        // Key design invariant:
-        // - Active production domain ALWAYS uses `app.prod_db_token_enc` (continuous production data).
-        // - Preview domain `r<seq>--<slug>` uses `rev.db_token_enc` (isolated CoW fork), falling back
-        //   to `prod_db_token_enc` only if the revision was explicitly created in SharedProd mode.
-        let sealed_db_tok = if is_production || rev.db_token_enc.is_empty() {
-            &app.prod_db_token_enc
-        } else {
-            &rev.db_token_enc
-        };
         let db_token = match state.sealer.open(sealed_db_tok) {
             Ok(t) => t,
             Err(e) => return error_response(e),
@@ -2144,7 +2180,19 @@ async fn serve_tenant_request(
             }
         }
 
-        let headers = req.headers().clone();
+        let mut headers = req.headers().clone();
+        if let Err(auth_resp) = app_auth::verify_and_inject_app_user_headers(
+            state,
+            &app,
+            &rev,
+            &db_token,
+            &path,
+            &mut headers,
+        )
+        .await
+        {
+            return auth_resp;
+        }
         let is_https = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())

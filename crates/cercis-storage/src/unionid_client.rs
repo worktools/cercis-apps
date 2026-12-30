@@ -17,6 +17,28 @@ pub struct AppliedMigrationsReport {
     pub diff: MigrationDiffReport,
 }
 
+/// End-user account stored inside a published app's own UnionID database (`_cercis_auth_users`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CercisAppEndUser {
+    pub id: String,
+    pub username: String,
+    pub email: String,
+    pub password_hash: String,
+    pub role: String,
+    pub created_at_ms: i64,
+}
+
+/// End-user session stored inside a published app's own UnionID database (`_cercis_auth_sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CercisAppEndUserSession {
+    pub token_hmac: String,
+    pub user_id: String,
+    pub username: String,
+    pub role: String,
+    pub expires_at_ms: i64,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDbInfo {
     pub name: String,
@@ -423,6 +445,223 @@ impl UnionIdClient {
 
         Ok(report)
     }
+
+    /// Lazily create `_cercis_auth_users` and `_cercis_auth_sessions` in the app's own UnionID DB.
+    pub async fn ensure_cercis_auth_tables(&self, db_token: &str, req_prefix: &str) -> Result<()> {
+        if self
+            .execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-users-probe"),
+                "from _cercis_auth_users",
+            )
+            .await
+            .is_err()
+        {
+            self.execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-users-init"),
+                "type CercisAuthUser =\n  id text\n  username text\n  email text\n  password_hash text\n  role text\n  created_at_ms int\ntable _cercis_auth_users CercisAuthUser\n  key id",
+            )
+            .await?;
+        }
+        if self
+            .execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-sessions-probe"),
+                "from _cercis_auth_sessions",
+            )
+            .await
+            .is_err()
+        {
+            self.execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-sessions-init"),
+                "type CercisAuthSession =\n  token_hmac text\n  user_id text\n  username text\n  role text\n  expires_at_ms int\n  created_at_ms int\ntable _cercis_auth_sessions CercisAuthSession\n  key token_hmac",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn cercis_auth_list_users(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+    ) -> Result<Vec<CercisAppEndUser>> {
+        self.ensure_cercis_auth_tables(db_token, req_prefix).await?;
+        let resp = self
+            .execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-users-list"),
+                "from _cercis_auth_users",
+            )
+            .await?;
+        let mut out = Vec::new();
+        if let Some(rows) = resp.get("rows").and_then(serde_json::Value::as_array) {
+            for row in rows {
+                if let (Some(id), Some(username), Some(email), Some(password_hash), Some(role)) = (
+                    extract_unid_text(row, "id"),
+                    extract_unid_text(row, "username"),
+                    extract_unid_text(row, "email"),
+                    extract_unid_text(row, "password_hash"),
+                    extract_unid_text(row, "role"),
+                ) {
+                    let created_at_ms = extract_unid_i64(row, "created_at_ms").unwrap_or(0);
+                    out.push(CercisAppEndUser {
+                        id: id.to_owned(),
+                        username: username.to_owned(),
+                        email: email.to_owned(),
+                        password_hash: password_hash.to_owned(),
+                        role: role.to_owned(),
+                        created_at_ms,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn cercis_auth_insert_user(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        user: &CercisAppEndUser,
+    ) -> Result<()> {
+        let params = serde_json::json!({
+            "row": {
+                "type": "record",
+                "fields": {
+                    "id": { "type": "text", "value": user.id },
+                    "username": { "type": "text", "value": user.username },
+                    "email": { "type": "text", "value": user.email },
+                    "password_hash": { "type": "text", "value": user.password_hash },
+                    "role": { "type": "text", "value": user.role },
+                    "created_at_ms": { "type": "int", "value": user.created_at_ms.to_string() },
+                }
+            }
+        });
+        self.execute_query_with_params(
+            db_token,
+            &format!("{req_prefix}-auth-user-insert"),
+            "insert _cercis_auth_users $row",
+            Some(params),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cercis_auth_insert_session(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        session: &CercisAppEndUserSession,
+    ) -> Result<()> {
+        self.ensure_cercis_auth_tables(db_token, req_prefix).await?;
+        let params = serde_json::json!({
+            "row": {
+                "type": "record",
+                "fields": {
+                    "token_hmac": { "type": "text", "value": session.token_hmac },
+                    "user_id": { "type": "text", "value": session.user_id },
+                    "username": { "type": "text", "value": session.username },
+                    "role": { "type": "text", "value": session.role },
+                    "expires_at_ms": { "type": "int", "value": session.expires_at_ms.to_string() },
+                    "created_at_ms": { "type": "int", "value": session.created_at_ms.to_string() },
+                }
+            }
+        });
+        self.execute_query_with_params(
+            db_token,
+            &format!("{req_prefix}-auth-sess-insert"),
+            "insert _cercis_auth_sessions $row",
+            Some(params),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cercis_auth_lookup_session(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        token_hmac: &str,
+    ) -> Result<Option<CercisAppEndUserSession>> {
+        let Ok(resp) = self
+            .execute_query(
+                db_token,
+                &format!("{req_prefix}-auth-sess-list"),
+                "from _cercis_auth_sessions",
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        if let Some(rows) = resp.get("rows").and_then(serde_json::Value::as_array) {
+            for row in rows {
+                if extract_unid_text(row, "token_hmac") == Some(token_hmac)
+                    && let (Some(user_id), Some(username), Some(role)) = (
+                        extract_unid_text(row, "user_id"),
+                        extract_unid_text(row, "username"),
+                        extract_unid_text(row, "role"),
+                    )
+                {
+                    let expires_at_ms = extract_unid_i64(row, "expires_at_ms").unwrap_or(0);
+                    let created_at_ms = extract_unid_i64(row, "created_at_ms").unwrap_or(0);
+                    if expires_at_ms > now {
+                        return Ok(Some(CercisAppEndUserSession {
+                            token_hmac: token_hmac.to_owned(),
+                            user_id: user_id.to_owned(),
+                            username: username.to_owned(),
+                            role: role.to_owned(),
+                            expires_at_ms,
+                            created_at_ms,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn cercis_auth_delete_session(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+        token_hmac: &str,
+    ) -> Result<()> {
+        let params = serde_json::json!({
+            "tok": { "type": "text", "value": token_hmac }
+        });
+        let _ = self
+            .execute_query_with_params(
+                db_token,
+                &format!("{req_prefix}-auth-sess-del"),
+                "delete _cercis_auth_sessions | filter token_hmac == $tok",
+                Some(params),
+            )
+            .await;
+        Ok(())
+    }
+}
+
+fn extract_unid_i64(row: &serde_json::Value, field: &str) -> Option<i64> {
+    let parse_val = |v: &serde_json::Value| -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            .or_else(|| {
+                v.get("value").and_then(|inner| {
+                    inner
+                        .as_i64()
+                        .or_else(|| inner.as_str().and_then(|s| s.parse().ok()))
+                })
+            })
+    };
+    row.get(field).and_then(parse_val).or_else(|| {
+        row.get("fields")
+            .and_then(|f| f.get(field))
+            .and_then(parse_val)
+    })
 }
 
 fn extract_introspected_table_names(resp: &serde_json::Value) -> Vec<String> {

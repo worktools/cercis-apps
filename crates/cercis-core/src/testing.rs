@@ -120,8 +120,8 @@ pub fn detect_destructive_migrations(
                 ["drop", "table", ..] => Some("drops an existing table (`drop table`)"),
                 ["drop", "type", ..] => Some("drops an existing schema type (`drop type`)"),
                 ["truncate", ..] => Some("truncates table data (`truncate`)"),
-                ["delete", rest @ ..] if !rest.contains(&"where") => {
-                    Some("unfiltered `delete` without a `where` clause")
+                ["delete", rest @ ..] if !rest.contains(&"where") && !rest.contains(&"filter") => {
+                    Some("unfiltered `delete` without a `filter`/`where` clause")
                 }
                 _ => None,
             };
@@ -619,7 +619,7 @@ mod tests {
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].migration_name, "002_drop.unid");
         assert!(findings[0].reason.contains("drop table"));
-        assert!(findings[1].reason.contains("without a `where`"));
+        assert!(findings[1].reason.contains("unfiltered `delete`"));
     }
 
     #[test]

@@ -298,6 +298,27 @@ impl AppMemberRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAuthMode {
+    /// No built-in `/_cercis/auth/*` endpoints; app is public or manages its own auth.
+    #[default]
+    None,
+    /// Built-in per-app end-user auth hosted at `/_cercis/auth/*` backed by `_cercis_auth_users`
+    /// and `_cercis_auth_sessions` in the app's own UnionID database (isolated from platform admin).
+    CercisUsers,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppApiProtect {
+    /// Strip spoofed `x-cercis-user-*` headers and inject verified identity when Bearer token is present.
+    #[default]
+    Optional,
+    /// Require a valid `cercis_u_` Bearer token on `/api/*` (except `/api/health`); return 401 otherwise.
+    Required,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppRecord {
     pub id: u64,
@@ -314,8 +335,18 @@ pub struct AppRecord {
     pub require_approval: bool,
     #[serde(default)]
     pub require_verified: bool,
+    #[serde(default)]
+    pub auth_mode: AppAuthMode,
+    #[serde(default = "default_true_bool")]
+    pub auth_allow_signup: bool,
+    #[serde(default)]
+    pub auth_protect_api: AppApiProtect,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,7 +529,7 @@ pub struct AppRuntimeLogEntry {
     pub stderr: String,
 }
 
-/// Project manifest (`cercis.toml`) placed in an application repository.
+/// Project manifest (`cercis.cirru` or `cercis.toml`) placed in an application repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CercisManifest {
     pub app: ManifestAppSection,
@@ -507,7 +538,29 @@ pub struct CercisManifest {
     #[serde(default)]
     pub test: ManifestTestSection,
     #[serde(default)]
+    pub auth: ManifestAuthSection,
+    #[serde(default)]
     pub runtime: ManifestRuntimeSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestAuthSection {
+    #[serde(default)]
+    pub mode: AppAuthMode,
+    #[serde(default = "default_true_bool")]
+    pub allow_signup: bool,
+    #[serde(default)]
+    pub protect_api: AppApiProtect,
+}
+
+impl Default for ManifestAuthSection {
+    fn default() -> Self {
+        Self {
+            mode: AppAuthMode::None,
+            allow_signup: true,
+            protect_api: AppApiProtect::Optional,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +660,45 @@ impl CercisManifest {
             ManifestTestSection::default()
         };
 
+        let auth = if let Some(a) = edn_map_get(&root, &["auth"]) {
+            let mode = match edn_opt_string_or_tag(a, &["mode"])?.as_deref() {
+                None | Some("none") => AppAuthMode::None,
+                Some("cercis-users") | Some("cercis_users") => AppAuthMode::CercisUsers,
+                Some(other) => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :auth/:mode must be 'none' or 'cercis-users', got '{other}'"
+                    )));
+                }
+            };
+            let allow_signup = match edn_map_get(a, &["allow-signup", "allow_signup"]) {
+                None | Some(Edn::Nil) => true,
+                Some(Edn::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :auth/:allow-signup expects bool, got {other}"
+                    )));
+                }
+            };
+            let protect_api = match edn_opt_string_or_tag(a, &["protect-api", "protect_api"])?
+                .as_deref()
+            {
+                None | Some("optional") => AppApiProtect::Optional,
+                Some("required") => AppApiProtect::Required,
+                Some(other) => {
+                    return Err(CercisError::bad_request(format!(
+                        "invalid cercis.cirru: :auth/:protect-api must be 'optional' or 'required', got '{other}'"
+                    )));
+                }
+            };
+            ManifestAuthSection {
+                mode,
+                allow_signup,
+                protect_api,
+            }
+        } else {
+            ManifestAuthSection::default()
+        };
+
         let runtime = if let Some(r) = edn_map_get(&root, &["runtime"]) {
             let allowed_egress_origins = match edn_map_get(
                 r,
@@ -644,6 +736,7 @@ impl CercisManifest {
             app,
             build,
             test,
+            auth,
             runtime,
         })
     }
@@ -707,10 +800,29 @@ impl CercisManifest {
             Edn::List(egress_list.into()),
         )];
 
+        let auth_entries = vec![
+            (
+                Edn::tag("mode"),
+                Edn::str(match self.auth.mode {
+                    AppAuthMode::None => "none",
+                    AppAuthMode::CercisUsers => "cercis-users",
+                }),
+            ),
+            (Edn::tag("allow-signup"), Edn::Bool(self.auth.allow_signup)),
+            (
+                Edn::tag("protect-api"),
+                Edn::str(match self.auth.protect_api {
+                    AppApiProtect::Optional => "optional",
+                    AppApiProtect::Required => "required",
+                }),
+            ),
+        ];
+
         let root = Edn::map_from_iter([
             (Edn::tag("app"), Edn::map_from_iter(app_entries)),
             (Edn::tag("build"), Edn::map_from_iter(build_entries)),
             (Edn::tag("test"), Edn::map_from_iter(test_entries)),
+            (Edn::tag("auth"), Edn::map_from_iter(auth_entries)),
             (Edn::tag("runtime"), Edn::map_from_iter(runtime_entries)),
         ]);
 
@@ -759,6 +871,18 @@ fn edn_map_get<'a>(edn: &'a Edn, keys: &[&str]) -> Option<&'a Edn> {
         }
     }
     None
+}
+
+fn edn_opt_string_or_tag(edn: &Edn, keys: &[&str]) -> Result<Option<String>> {
+    match edn_map_get(edn, keys) {
+        None | Some(Edn::Nil) => Ok(None),
+        Some(Edn::Str(s)) => Ok(Some(s.to_string())),
+        Some(Edn::Tag(t)) => Ok(Some(t.arc_str().to_string())),
+        Some(other) => Err(CercisError::bad_request(format!(
+            "invalid cercis.cirru: key :{} expects string or tag, got {other}",
+            keys[0]
+        ))),
+    }
 }
 
 fn edn_opt_string(edn: &Edn, keys: &[&str]) -> Result<Option<String>> {
@@ -881,6 +1005,17 @@ impl SecretSealer {
         let out = mac.finalize().into_bytes();
         out.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    /// Compute per-application domain-separated HMAC-SHA256 digest for `/_cercis/auth/*`
+    /// end-user session tokens so tokens can never cross application or control-plane boundaries.
+    pub fn hash_app_user_token(&self, app_id: u64, token: &str) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.mac_key).expect("HMAC accepts 32-byte secret");
+        mac.update(format!("cercis-app-user-token-v1:{app_id}:").as_bytes());
+        mac.update(token.as_bytes());
+        let out = mac.finalize().into_bytes();
+        out.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 fn derive_subkey(master: &[u8], context: &[u8]) -> [u8; 32] {
@@ -897,6 +1032,14 @@ pub fn generate_api_token() -> Result<(String, String)> {
     let full = format!("cercis_pat_{}", URL_SAFE_NO_PAD.encode(bytes));
     let prefix = full.chars().take(18).collect::<String>();
     Ok((full, prefix))
+}
+
+/// Generate a per-app end-user session token (`cercis_u_<random>`) isolated from platform admin tokens.
+pub fn generate_app_user_token() -> Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| CercisError::internal(format!("generate app user token: {e}")))?;
+    Ok(format!("cercis_u_{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
 #[cfg(test)]
