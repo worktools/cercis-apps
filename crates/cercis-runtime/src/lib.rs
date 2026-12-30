@@ -15,13 +15,14 @@ use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cercis_core::{CercisError, Result};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
+use tokio::sync::Notify;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
@@ -45,16 +46,28 @@ pub struct RuntimeConfig {
     pub max_memory_bytes: usize,
     pub request_timeout: Duration,
     pub idle_unload: Duration,
+    pub max_loaded_components: usize,
 }
 
 impl RuntimeConfig {
     pub fn with_defaults(cwasm_dir: impl Into<PathBuf>, unionid_url: impl Into<String>) -> Self {
+        let idle_unload_secs = std::env::var("CERCIS_WASI_IDLE_UNLOAD_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.max(5))
+            .unwrap_or(60);
+        let max_loaded_components = std::env::var("CERCIS_WASI_MAX_LOADED")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.max(1))
+            .unwrap_or(16);
         Self {
             cwasm_dir: cwasm_dir.into(),
             unionid_url: unionid_url.into(),
             max_memory_bytes: 64 * 1024 * 1024,
             request_timeout: Duration::from_secs(10),
-            idle_unload: Duration::from_secs(180),
+            idle_unload: Duration::from_secs(idle_unload_secs),
+            max_loaded_components,
         }
     }
 }
@@ -189,6 +202,46 @@ struct CachedProxyEntry {
     last_used: Mutex<Instant>,
 }
 
+struct EpochTickerState {
+    active: usize,
+    shutdown: bool,
+}
+
+/// RAII guard that wakes the Wasmtime epoch ticker while at least one WASI invocation is in flight
+/// and lets it park completely (0 CPU wakeups) when the server is idle.
+struct EpochActivityGuard {
+    state: Arc<(Mutex<EpochTickerState>, Condvar)>,
+}
+
+impl EpochActivityGuard {
+    fn acquire(state: &Arc<(Mutex<EpochTickerState>, Condvar)>) -> Self {
+        let mut guard = state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_idle = guard.active == 0;
+        guard.active += 1;
+        if was_idle {
+            state.1.notify_one();
+        }
+        drop(guard);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for EpochActivityGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active = guard.active.saturating_sub(1);
+    }
+}
+
 /// Thread-safe Wasmtime `wasi:http/proxy@0.2` runtime pool with Scale-to-0 unloading.
 #[derive(Clone)]
 pub struct WasiHttpPool {
@@ -201,12 +254,19 @@ struct WasiHttpPoolInner {
     engine: Engine,
     linker: Linker<GuestStoreState>,
     loaded: RwLock<BTreeMap<String, Arc<CachedProxyEntry>>>,
-    shutdown: Arc<AtomicBool>,
+    epoch_state: Arc<(Mutex<EpochTickerState>, Condvar)>,
+    reaper_notify: Arc<Notify>,
 }
 
 impl Drop for WasiHttpPoolInner {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        let mut guard = self
+            .epoch_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shutdown = true;
+        self.epoch_state.1.notify_all();
     }
 }
 
@@ -234,18 +294,44 @@ impl WasiHttpPool {
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
             .map_err(|e| CercisError::internal(format!("link wasi-http p2 interfaces: {e}")))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let epoch_state = Arc::new((
+            Mutex::new(EpochTickerState {
+                active: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
         let ticker_engine = engine.weak();
-        let ticker_shutdown = Arc::clone(&shutdown);
+        let ticker_state = Arc::clone(&epoch_state);
         std::thread::Builder::new()
             .name("cercis-wasmtime-epoch".into())
             .spawn(move || {
-                while !ticker_shutdown.load(Ordering::Acquire) {
-                    std::thread::sleep(EPOCH_TICK_INTERVAL);
-                    let Some(eng) = ticker_engine.upgrade() else {
+                let (lock, cvar) = &*ticker_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    while guard.active == 0 && !guard.shutdown {
+                        guard = cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if guard.shutdown {
                         break;
-                    };
-                    eng.increment_epoch();
+                    }
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, EPOCH_TICK_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next_guard;
+                    if guard.shutdown {
+                        break;
+                    }
+                    if guard.active > 0 {
+                        let Some(eng) = ticker_engine.upgrade() else {
+                            break;
+                        };
+                        eng.increment_epoch();
+                    }
                 }
             })
             .map_err(|e| CercisError::internal(format!("spawn epoch ticker thread: {e}")))?;
@@ -257,7 +343,8 @@ impl WasiHttpPool {
                 engine,
                 linker,
                 loaded: RwLock::new(BTreeMap::new()),
-                shutdown,
+                epoch_state,
+                reaper_notify: Arc::new(Notify::new()),
             }),
         })
     }
@@ -307,21 +394,46 @@ impl WasiHttpPool {
         fs::rename(&tmp_path, &final_path)
             .map_err(|e| CercisError::internal(format!("publish cwasm cache: {e}")))?;
 
-        // Seed hot cache immediately.
+        // Seed hot cache immediately (bounded by `max_loaded_components` LRU cap).
+        self.insert_cached_proxy(wasm_sha256, pre);
+
+        Ok(final_path)
+    }
+
+    fn insert_cached_proxy(
+        &self,
+        wasm_sha256: &str,
+        pre: ProxyPre<GuestStoreState>,
+    ) -> Arc<CachedProxyEntry> {
         let mut map = self
             .inner
             .loaded
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(
-            wasm_sha256.to_owned(),
-            Arc::new(CachedProxyEntry {
-                pre,
-                last_used: Mutex::new(Instant::now()),
-            }),
-        );
-
-        Ok(final_path)
+        let max_cap = self.inner.config.max_loaded_components.max(1);
+        if !map.contains_key(wasm_sha256) && map.len() >= max_cap {
+            // Evict least-recently-used component to keep memory strictly bounded.
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, entry)| {
+                    *entry
+                        .last_used
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                map.remove(&k);
+            }
+        }
+        let entry = Arc::new(CachedProxyEntry {
+            pre,
+            last_used: Mutex::new(Instant::now()),
+        });
+        map.insert(wasm_sha256.to_owned(), Arc::clone(&entry));
+        drop(map);
+        self.inner.reaper_notify.notify_one();
+        entry
     }
 
     /// Return the number of currently resident `Component` handles in memory.
@@ -333,9 +445,77 @@ impl WasiHttpPool {
             .len()
     }
 
+    /// Return the number of currently executing WASI invocations.
+    pub fn active_invocations(&self) -> usize {
+        self.inner
+            .epoch_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+    }
+
+    /// Configured idle unload duration in seconds.
+    pub fn idle_unload_secs(&self) -> u64 {
+        self.inner.config.idle_unload.as_secs()
+    }
+
+    /// Compute how long until the oldest resident component reaches `idle_unload`,
+    /// or `None` when already scaled to zero (`loaded_count() == 0`).
+    pub fn next_eviction_delay(&self) -> Option<Duration> {
+        let max_idle = self.inner.config.idle_unload;
+        let map = self
+            .inner
+            .loaded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.is_empty() {
+            return None;
+        }
+        let min_remaining = map
+            .values()
+            .map(|entry| {
+                let elapsed = entry
+                    .last_used
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .elapsed();
+                max_idle.saturating_sub(elapsed)
+            })
+            .min()
+            .unwrap_or(Duration::ZERO);
+        Some(min_remaining.max(Duration::from_millis(250)))
+    }
+
+    /// Spawn a demand-driven Scale-to-0 reaper task. When 0 components are resident in memory,
+    /// the task parks on `Notify` with zero wakeups and zero CPU usage.
+    pub fn spawn_idle_reaper(&self, shutdown: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+        let pool = self.clone();
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::Acquire) {
+                let Some(delay) = pool.next_eviction_delay() else {
+                    pool.inner.reaper_notify.notified().await;
+                    continue;
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = pool.evict_idle();
+                    }
+                    _ = pool.inner.reaper_notify.notified() => {}
+                }
+            }
+        })
+    }
+
     /// Evict all cached `Component` handles that have been idle for at least `idle_unload`.
     /// Returns the number of unloaded components (Scale-to-0).
     pub fn evict_idle(&self) -> usize {
+        if self.loaded_count() == 0 {
+            return 0;
+        }
         let max_idle = self.inner.config.idle_unload;
         let mut map = self
             .inner
@@ -428,20 +608,7 @@ impl WasiHttpPool {
         let pre = ProxyPre::new(instance_pre)
             .map_err(|e| CercisError::internal(format!("ProxyPre cached cwasm: {e:#}")))?;
 
-        let mut map = self
-            .inner
-            .loaded
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = map
-            .entry(wasm_sha256.to_owned())
-            .or_insert_with(|| {
-                Arc::new(CachedProxyEntry {
-                    pre: pre.clone(),
-                    last_used: Mutex::new(Instant::now()),
-                })
-            })
-            .clone();
+        let entry = self.insert_cached_proxy(wasm_sha256, pre);
         Ok((entry.pre.clone(), true))
     }
 
@@ -450,10 +617,34 @@ impl WasiHttpPool {
         &self,
         ctx: WasiInvocationContext,
         input: WasiHttpInput,
-        fallback_wasm_loader: impl FnOnce() -> Result<Vec<u8>>,
+        fallback_wasm_loader: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
     ) -> Result<WasiHttpOutput> {
         let started = Instant::now();
-        let (pre, cold_loaded) = self.load_or_get_proxy(&ctx.wasm_sha256, fallback_wasm_loader)?;
+        let _epoch_guard = EpochActivityGuard::acquire(&self.inner.epoch_state);
+        // Fast warm path stays on the current worker thread; cold `.cwasm` deserialization
+        // is offloaded to `spawn_blocking` so concurrent requests are never stalled.
+        let (pre, cold_loaded) = if let Some(existing) = self
+            .inner
+            .loaded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ctx.wasm_sha256)
+            .cloned()
+        {
+            *existing
+                .last_used
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+            (existing.pre.clone(), false)
+        } else {
+            let pool = self.clone();
+            let sha = ctx.wasm_sha256.clone();
+            tokio::task::spawn_blocking(move || pool.load_or_get_proxy(&sha, fallback_wasm_loader))
+                .await
+                .map_err(|e| {
+                    CercisError::internal(format!("cold-load WASI task panicked: {e}"))
+                })??
+        };
 
         let mut allowed_origins = BTreeSet::new();
         allowed_origins.insert(self.inner.unionid_origin.clone());
@@ -712,5 +903,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(pool.loaded_count(), 0);
+        assert_eq!(pool.active_invocations(), 0);
+        assert!(pool.next_eviction_delay().is_none());
+        assert_eq!(pool.evict_idle(), 0);
     }
 }

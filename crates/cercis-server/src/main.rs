@@ -136,6 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let gc_handle = state.spawn_gc_worker(Arc::clone(&shutdown));
     let cron_handle = state.spawn_cron_worker(Arc::clone(&shutdown));
+    let reaper_handle = state.runtime.spawn_idle_reaper(Arc::clone(&shutdown));
     let app = build_router(Arc::clone(&state));
 
     println!(
@@ -152,7 +153,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     shutdown.store(true, Ordering::Release);
+    state.notify_schedules_changed();
     gc_handle.abort();
     cron_handle.abort();
+    reaper_handle.abort();
     Ok(())
 }

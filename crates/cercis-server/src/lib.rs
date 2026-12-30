@@ -70,6 +70,7 @@ pub struct ServerState {
     pub runtime: WasiHttpPool,
     pub rate_limiter: rate_limit::LoginRateLimiter,
     pub qr_tickets: Mutex<BTreeMap<String, app_auth::QrHandoffTicket>>,
+    pub cron_wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl ServerState {
@@ -103,6 +104,7 @@ impl ServerState {
             runtime,
             rate_limiter: rate_limit::LoginRateLimiter::new(),
             qr_tickets: Mutex::new(BTreeMap::new()),
+            cron_wakeup: Arc::new(tokio::sync::Notify::new()),
         });
         let _ = state.ensure_default_config_file();
         let _ = state.sync_unionid_tokens_file();
@@ -462,6 +464,43 @@ impl ServerState {
         Ok(ran)
     }
 
+    /// Compute the shortest wait until the next enabled production schedule becomes due.
+    /// Returns `None` when no app has any enabled schedule so the cron worker can park at 0% CPU.
+    pub fn next_schedule_delay(&self) -> Option<Duration> {
+        let now = now_ms();
+        let Ok(apps) = self.meta.list_all_apps() else {
+            return Some(Duration::from_secs(30));
+        };
+        let mut min_wait_ms: Option<i64> = None;
+        for app in apps {
+            if app.active_revision_seq.is_none() {
+                continue;
+            }
+            for sched in &app.schedules {
+                if !sched.enabled {
+                    continue;
+                }
+                let interval_ms = (sched.every_secs.max(30) as i64) * 1000;
+                let wait_ms = match sched.last_run_at_ms {
+                    None => 0,
+                    Some(last) => (last + interval_ms - now).max(0),
+                };
+                min_wait_ms = Some(match min_wait_ms {
+                    Some(cur) => cur.min(wait_ms),
+                    None => wait_ms,
+                });
+            }
+        }
+        min_wait_ms.map(|ms| {
+            let clamped = ms.clamp(1_000, 300_000) as u64;
+            Duration::from_millis(clamped)
+        })
+    }
+
+    pub fn notify_schedules_changed(&self) {
+        self.cron_wakeup.notify_one();
+    }
+
     pub fn spawn_cron_worker(
         self: &Arc<Self>,
         shutdown: Arc<AtomicBool>,
@@ -469,11 +508,20 @@ impl ServerState {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             while !shutdown.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                if shutdown.load(Ordering::Acquire) {
-                    break;
+                let Some(delay) = state.next_schedule_delay() else {
+                    // Zero enabled schedules -> park completely until schedules are configured.
+                    state.cron_wakeup.notified().await;
+                    continue;
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = state.run_due_schedules_pass().await;
+                    }
+                    _ = state.cron_wakeup.notified() => {}
                 }
-                let _ = state.run_due_schedules_pass().await;
             }
         })
     }
@@ -813,6 +861,8 @@ async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
             "base_domain": state.config.base_domain,
             "console_hosts": state.config.console_hosts,
             "loaded_wasm_components": state.runtime.loaded_count(),
+            "active_wasm_invocations": state.runtime.active_invocations(),
+            "wasi_idle_unload_secs": state.runtime.idle_unload_secs(),
             "user_count": user_count,
             "bootstrap_needed": user_count == 0,
         }))
@@ -1927,6 +1977,7 @@ async fn api_deploy_revision(
             }
         }
         let _ = state.meta.update_app_schedules(app.id, parsed);
+        state.notify_schedules_changed();
     }
 
     let _ = state.meta.append_audit_log(
@@ -4247,6 +4298,7 @@ async fn api_put_app_schedules(
             parsed.push(s);
         }
         let updated = state.meta.update_app_schedules(app.id, parsed)?;
+        state.notify_schedules_changed();
         let _ = state.meta.append_audit_log(
             user.id,
             Some(&app.slug),
