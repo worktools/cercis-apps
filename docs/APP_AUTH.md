@@ -9,7 +9,7 @@ Cercis Apps 为每个已发布应用提供**与平台管理后台彻底隔离**�
 | 维度 | 命名 / 路径 | 隔离保证 |
 | --- | --- | --- |
 | UnionID 内建表 | `_cercis_auth_users`（类型 `CercisAuthUser`）<br>`_cercis_auth_sessions`（类型 `CercisAuthSession`） | 存储在**该应用自己的 UnionID 库**内；与平台 `platform_meta.redb` 物理隔离，并随 CoW 预览分支自动隔离分叉 |
-| 托管鉴权路径 | `/_cercis/auth/register`<br>`/_cercis/auth/login`<br>`/_cercis/auth/me`<br>`/_cercis/auth/logout`<br>`/_cercis/auth/ui` | 挂载在应用主域名（`<slug>.apps.topix.im`）与预览域名（`rev<seq>--<slug>.apps.topix.im`）同域下 |
+| 托管鉴权路径 | `/_cercis/auth/register`<br>`/_cercis/auth/login`<br>`/_cercis/auth/me`<br>`/_cercis/auth/logout`<br>`/_cercis/auth/qr/issue`<br>`/_cercis/auth/qr/claim`<br>`/_cercis/auth/ui` | 挂载在应用主域名（`<slug>.apps.topix.im`）与预览域名（`rev<seq>--<slug>.apps.topix.im`）同域下 |
 | 会话 Token | `cercis_u_<random>` | 按应用 ID 域隔离 HMAC-SHA256；平台管理 Token（`cercis_pat_...`）及其他应用 Token 均无法通行 |
 | 网关注入可信头 | `x-cercis-user-id`<br>`x-cercis-user-name`<br>`x-cercis-user-role` | 网关转发 `/api/*` 前先剥离客户端伪造的同名头，验签有效后注入真实身份 |
 
@@ -108,9 +108,15 @@ curl -X POST https://notes.apps.topix.im/_cercis/auth/logout \
   -H "Authorization: Bearer cercis_u_..."
 ```
 
-### 开箱即用托管登录页：`GET /_cercis/auth/ui?next=/`
+### 开箱即用托管登录页与手机扫码免密接力：`GET /_cercis/auth/ui?next=/`
 
-如果前端不想自己实现登录表单，直接跳转 `/_cercis/auth/ui?next=/`：页面登录/注册成功后会自动将 Token 写入同域 `localStorage["cercis_app_token"]` 并跳回 `next` 路径。
+如果前端不想自己实现登录表单，直接跳转 `/_cercis/auth/ui?next=/`：
+- 页面登录/注册成功后会自动将 Token 写入同域 `localStorage["cercis_app_token"]` 并跳回 `next` 路径；
+- **跨设备二维码免密接力**：已在桌面浏览器登录的用户打开 `/_cercis/auth/ui`（或由业务前端调用 `POST /_cercis/auth/qr/issue` 携带当前 `Bearer cercis_u_...`）可生成 **90 秒有效、一次性使用** 的 SVG 登录二维码；手机相机直接扫码（或移动端 Chrome 通过页面内置 `BarcodeDetector` 按钮扫码）访问 `/_cercis/auth/qr/claim?ticket=...&next=/` 即可签发全新独立会话写入手机 `localStorage["cercis_app_token"]`，免去移动端输入长密码。
+
+### 防暴力破解限流
+
+`POST /_cercis/auth/login`（及平台 `/api/v1/auth/login`）内置按客户端 IP + 账号维度的滑动窗口限流：5 分钟内连续失败达 10 次将返回 `HTTP 429 Too Many Requests`（`E_RATE_LIMITED`），登录成功后自动清零计数。
 
 ## 4. 前端与 WASI 后端接入要点
 

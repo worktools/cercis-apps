@@ -33,9 +33,22 @@ cercis whoami --format json
 
 > 预览前缀固定为 `rev<seq>--<slug>`，保证双连字符 `--` 位于第 5 位及之后，符合 IDNA2008（RFC 5891）标签规则，可自动签发 Let's Encrypt HTTPS 证书。
 
-## 3. 项目清单：`cercis.cirru`（优先）与 `cercis.toml`（兜底）
+## 3. 脚手架模板与项目清单：`cercis.cirru`（优先）与 `cercis.toml`（兜底）
 
-在项目根目录运行 `cercis init` 默认生成 `cercis.cirru`（如需 TOML 可传 `--manifest-format toml`）。若目录中同时存在两者，CLI 会报错提示仅保留一份。
+在项目根目录运行 `cercis init` 默认生成 `cercis.cirru`（如需 TOML 可传 `--manifest-format toml`），并支持三种开箱即用的脚手架模板：
+
+```bash
+# 1. 完整全栈模板（Respo 前端 + Calcit WASI 0.2 HTTP 后端 + UnionID 迁移 + /_cercis/auth 门禁 + tests/*.cirru）
+cercis init my-notes --slug my-notes --template calcit-fullstack
+
+# 2. 纯静态 / 单页前端模板
+cercis init my-spa --slug my-spa --template static-spa
+
+# 3. 仅在现有项目中生成最小 cercis.cirru 清单
+cercis init . --slug existing-app --template minimal
+```
+
+若目录中同时存在 `cercis.cirru` 与 `cercis.toml`，CLI 会报错提示仅保留一份。
 
 ```cirru
 {}
@@ -140,9 +153,24 @@ cercis rollback notes
 - `:assert-expr`：支持 `==`、`!=`、`>=`、`>`、`<=`、`<` 及整数 `+` / `-` 运算
 - **生产防误写守卫**：不带 `--revision` 对线上主版本执行含写操作（`POST`/`PUT`/`PATCH`/`DELETE`）的用例时，CLI 默认拒绝执行，防止误写生产数据。
 
-## 7. 环境变量、出站白名单与运行日志
+## 7. 数据库排障、错误聚合、环境变量与运行日志
 
 ```bash
+# 查看主库或指定 CoW 预览分支的用户表与当前行数（自动隐藏平台内建 _cercis_* 表）
+cercis db tables notes
+cercis db tables notes --revision 4
+
+# 执行 UnionID 查询（默认强制只读拦截；仅 Owner/Admin 显式加 --write 才允许写操作并记入审计日志）
+cercis db query notes "from notes | take 10"
+cercis db query notes "from notes" --revision 4
+
+# 查看某应用通过 /_cercis/auth/* 注册的独立终端用户列表
+cercis db users notes
+
+# 查看聚合的高优异常（WASI 5xx / Trap / 15s 超时 / 前端未捕获 JS 异常）
+cercis errors notes --limit 20
+cercis errors
+
 # 设置加密环境变量与允许 WASI 后端访问的外部域名白名单
 cercis env set notes OPENAI_API_KEY=sk-... --allow-egress https://api.openai.com
 
@@ -155,11 +183,13 @@ cercis rev pin notes 4
 cercis rev delete notes 3
 ```
 
+前端页面也可将 `window.onerror` / `unhandledrejection` 上报至同域内置端点 `POST /_cercis/telemetry/error`（JSON `{"message":"...","path":location.pathname}`），错误会与后端 WASI 5xx / Trap 一并出现在 `cercis errors <slug>` 及管理控制台中。
+
 WASI 后端运行时自动注入以下只读环境变量：
 - `UNIONID_URL`、`UNIONID_TOKEN`（自动指向当前主库或当前 CoW 预览库）
 - `CERCIS_APP_SLUG`、`CERCIS_REVISION`、`CERCIS_ENV`（`production` 或 `preview`）
 
 ## 限制
 
-- WASI 后端组件需符合标准 `wasi:http/proxy@0.2.x`，且默认仅允许出站访问内置 `unionid` 与 `--allow-egress` 显式声明的源站。
+- WASI 后端组件需符合标准 `wasi:http/proxy@0.2.x`，单次请求硬超时为 15 秒（超时自动中止实例并返回 `504 Gateway Timeout`），且默认仅允许出站访问内置 `unionid` 与 `--allow-egress` 显式声明的源站。
 - 单次部署请求体（前端 `tar.gz` + WASI `.wasm`）上限为 32 MiB，预览分支默认 TTL 为 72 小时（可用 `--ttl-hours 0` 或 `cercis rev pin` 保留）。

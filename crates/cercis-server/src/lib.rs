@@ -2,12 +2,13 @@
 //! + Background CoW Preview GC for `cercis-apps`.
 
 mod app_auth;
+mod rate_limit;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -22,11 +23,12 @@ use base64::{
     engine::general_purpose::URL_SAFE_NO_PAD,
 };
 use cercis_core::{
-    AppApiProtect, AppAuthMode, AppMemberRole, AppRecord, AppRuntimeLogEntry, ApprovalStatus,
-    CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, HostRoute, MigrationScript, Result,
-    RevisionDbMode, RevisionRecord, RevisionStatus, SecretSealer, UserRecord, UserRole,
-    classify_host_with_consoles, generate_api_token, generate_cli_device_codes, hash_password,
-    now_ms, sha256_hex, verify_password,
+    AppApiProtect, AppAuthMode, AppErrorLogEntry, AppMemberRole, AppRecord, AppRuntimeLogEntry,
+    ApprovalStatus, CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, HostRoute,
+    MigrationScript, Result, RevisionDbMode, RevisionRecord, RevisionStatus, SecretSealer,
+    UserRecord, UserRole, classify_host_with_consoles, generate_api_token,
+    generate_cli_device_codes, hash_password, is_read_only_unid_query, now_ms, sha256_hex,
+    verify_password,
 };
 use cercis_runtime::{WasiHttpInput, WasiHttpPool, WasiInvocationContext};
 use cercis_storage::{
@@ -64,6 +66,8 @@ pub struct ServerState {
     pub blobs: Arc<LocalFsBlobStore>,
     pub unionid: UnionIdClient,
     pub runtime: WasiHttpPool,
+    pub rate_limiter: rate_limit::LoginRateLimiter,
+    pub qr_tickets: Mutex<BTreeMap<String, app_auth::QrHandoffTicket>>,
 }
 
 impl ServerState {
@@ -95,6 +99,8 @@ impl ServerState {
             blobs,
             unionid,
             runtime,
+            rate_limiter: rate_limit::LoginRateLimiter::new(),
+            qr_tickets: Mutex::new(BTreeMap::new()),
         });
         let _ = state.sync_unionid_tokens_file();
         Ok(state)
@@ -268,6 +274,11 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/apps/{slug}/promote", post(api_promote_app))
         .route("/api/v1/apps/{slug}/rollback", post(api_rollback_app))
         .route("/api/v1/apps/{slug}/logs", get(api_app_logs))
+        .route("/api/v1/apps/{slug}/errors", get(api_app_errors))
+        .route("/api/v1/apps/{slug}/db/tables", get(api_app_db_tables))
+        .route("/api/v1/apps/{slug}/db/query", post(api_app_db_query))
+        .route("/api/v1/apps/{slug}/auth-users", get(api_app_auth_users))
+        .route("/api/v1/errors", get(api_global_errors))
         .route("/api/v1/approvals", get(api_list_approvals))
         .route("/api/v1/approvals/{id}/decide", post(api_decide_approval))
         .route("/api/v1/audit-logs", get(api_list_audit_logs))
@@ -348,6 +359,8 @@ fn error_response(err: CercisError) -> Response {
         "E_NOT_FOUND" => StatusCode::NOT_FOUND,
         "E_CONFLICT" => StatusCode::CONFLICT,
         "E_GONE" => StatusCode::GONE,
+        "E_RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
+        "E_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -566,7 +579,19 @@ struct LoginReq {
     password: String,
 }
 
-async fn api_login(State(state): State<Arc<ServerState>>, Json(req): Json<LoginReq>) -> Response {
+async fn api_login(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let rate_key = format!(
+        "{}:{}",
+        app_auth::client_ip_hint(&headers),
+        req.username.trim().to_ascii_lowercase()
+    );
+    if let Err(rate_err) = state.rate_limiter.check_allowed("console-login", &rate_key) {
+        return error_response(rate_err);
+    }
     let res = (|| -> ApiResult<_> {
         let user = state
             .meta
@@ -580,17 +605,27 @@ async fn api_login(State(state): State<Arc<ServerState>>, Json(req): Json<LoginR
     })();
 
     match res {
-        Ok((user, session_token, cookie)) => (
-            StatusCode::OK,
-            [(header::SET_COOKIE, cookie)],
-            Json(serde_json::json!({
-                "ok": true,
-                "user": serialize_user_view(&user),
-                "session_token": session_token,
-            })),
-        )
-            .into_response(),
-        Err(err) => error_response(err),
+        Ok((user, session_token, cookie)) => {
+            state.rate_limiter.clear("console-login", &rate_key);
+            (
+                StatusCode::OK,
+                [(header::SET_COOKIE, cookie)],
+                Json(serde_json::json!({
+                    "ok": true,
+                    "user": serialize_user_view(&user),
+                    "session_token": session_token,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            if err.code == "E_UNAUTHORIZED" {
+                state
+                    .rate_limiter
+                    .record_failure("console-login", &rate_key);
+            }
+            error_response(err)
+        }
     }
 }
 
@@ -1954,6 +1989,229 @@ async fn api_app_logs(
     into_api_resp(res, StatusCode::OK)
 }
 
+async fn api_app_errors(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let _ = require_app_role(&state, &slug, &user)?;
+        let errors = state.meta.list_error_logs(Some(&slug), query.limit);
+        Ok(serde_json::json!({ "ok": true, "errors": errors }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+async fn api_global_errors(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let res = (|| -> ApiResult<_> {
+        let user = authenticate_user(&state, &headers)?;
+        let all = state.meta.list_error_logs(None, query.limit);
+        let visible: Vec<_> = if user.role == UserRole::Admin {
+            all
+        } else {
+            let my_slugs: std::collections::BTreeSet<String> = state
+                .meta
+                .list_apps_for_user(&user)?
+                .into_iter()
+                .map(|a| a.slug)
+                .collect();
+            all.into_iter()
+                .filter(|e| my_slugs.contains(&e.app_slug))
+                .collect()
+        };
+        Ok(serde_json::json!({ "ok": true, "errors": visible }))
+    })();
+    into_api_resp(res, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct DbRevisionQuery {
+    revision: Option<u64>,
+}
+
+fn resolve_app_db_target(
+    state: &ServerState,
+    app: &AppRecord,
+    revision: Option<u64>,
+) -> Result<(String, String)> {
+    if let Some(seq) = revision {
+        let rev = state
+            .meta
+            .get_revision(app.id, seq)?
+            .ok_or_else(|| CercisError::not_found(format!("revision r{seq} not found")))?;
+        if rev.status == RevisionStatus::Expired {
+            return Err(CercisError::bad_request(format!(
+                "revision r{seq} has expired and its CoW database was reclaimed"
+            )));
+        }
+        let sealed = if rev.db_token_enc.is_empty() {
+            &app.prod_db_token_enc
+        } else {
+            &rev.db_token_enc
+        };
+        Ok((rev.db_name, state.sealer.open(sealed)?))
+    } else {
+        Ok((
+            app.prod_db_name.clone(),
+            state.sealer.open(&app.prod_db_token_enc)?,
+        ))
+    }
+}
+
+async fn api_app_db_tables(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<DbRevisionQuery>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, _) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    let (db_name, db_token) = match resolve_app_db_target(&state, &app, query.revision) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    let counts = state
+        .unionid
+        .snapshot_table_counts(&db_token, &format!("cercis-db-tables-{slug}"))
+        .await;
+    let tables: Vec<_> = counts
+        .into_iter()
+        .map(|(name, rows)| serde_json::json!({ "name": name, "rows": rows }))
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "slug": slug,
+        "revision": query.revision,
+        "db_name": db_name,
+        "tables": tables,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AppDbQueryReq {
+    query: String,
+    revision: Option<u64>,
+    #[serde(default)]
+    allow_write: bool,
+}
+
+async fn api_app_db_query(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Json(req): Json<AppDbQueryReq>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, role) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !req.allow_write && !is_read_only_unid_query(&req.query) {
+        return error_response(CercisError::bad_request(
+            "query contains write or DDL statements; pass `--write` (`allow_write: true`) to confirm",
+        ));
+    }
+    if req.allow_write && !role.can_manage_members() {
+        return error_response(CercisError::forbidden(
+            "only app Owner or platform Admin can execute write queries via `cercis db query --write`",
+        ));
+    }
+    let (db_name, db_token) = match resolve_app_db_target(&state, &app, req.revision) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    if req.allow_write {
+        let _ = state.meta.append_audit_log(
+            user.id,
+            Some(&slug),
+            "db.write_query",
+            &db_name,
+            req.query.chars().take(120).collect::<String>(),
+        );
+    }
+    match state
+        .unionid
+        .execute_query(&db_token, &format!("cercis-db-q-{slug}"), &req.query)
+        .await
+    {
+        Ok(val) => Json(serde_json::json!({
+            "ok": true,
+            "slug": slug,
+            "revision": req.revision,
+            "db_name": db_name,
+            "read_only": !req.allow_write,
+            "result": val,
+        }))
+        .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn api_app_auth_users(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+    Query(query): Query<DbRevisionQuery>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers) {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let (app, _) = match require_app_role(&state, &slug, &user) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    let (db_name, db_token) = match resolve_app_db_target(&state, &app, query.revision) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    match state
+        .unionid
+        .cercis_auth_list_users(&db_token, &format!("cercis-db-users-{slug}"))
+        .await
+    {
+        Ok(users) => {
+            let safe_users: Vec<_> = users
+                .into_iter()
+                .map(|u| {
+                    serde_json::json!({
+                        "id": u.id,
+                        "username": u.username,
+                        "email": u.email,
+                        "role": u.role,
+                        "created_at_ms": u.created_at_ms,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({
+                "ok": true,
+                "slug": slug,
+                "revision": query.revision,
+                "db_name": db_name,
+                "users": safe_users,
+            }))
+            .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
 async fn api_list_approvals(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     let res = (|| -> ApiResult<_> {
         let user = authenticate_user(&state, &headers)?;
@@ -2159,8 +2417,49 @@ async fn serve_tenant_request(
             Ok(t) => t,
             Err(e) => return error_response(e),
         };
-        return app_auth::serve_cercis_app_auth(state, &app, &rev, &db_token, &method, &path, req)
-            .await;
+        return app_auth::serve_cercis_app_auth(
+            state,
+            &app,
+            &rev,
+            is_production,
+            &db_token,
+            raw_host,
+            &method,
+            &path,
+            req,
+        )
+        .await;
+    }
+
+    // Built-in frontend JS error telemetry collector (`POST /_cercis/telemetry/error`).
+    if method == Method::POST && path == "/_cercis/telemetry/error" {
+        if let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await
+            && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            let msg = doc
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("client error")
+                .chars()
+                .take(400)
+                .collect::<String>();
+            let client_path = doc
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("/")
+                .to_owned();
+            state.meta.push_error_log(AppErrorLogEntry {
+                timestamp_ms: now_ms(),
+                app_slug: app.slug.clone(),
+                revision_seq: rev.seq,
+                source: "client_js".to_owned(),
+                method: "CLIENT".to_owned(),
+                path: client_path,
+                status: 0,
+                message: msg,
+            });
+        }
+        return Json(serde_json::json!({ "ok": true })).into_response();
     }
 
     let route_to_wasi = rev.wasm_sha256.is_some()
@@ -2237,6 +2536,27 @@ async fn serve_tenant_request(
 
         match invoke_res {
             Ok(out) => {
+                let status_u16 = out.status.as_u16();
+                if status_u16 >= 500 || !out.stderr.trim().is_empty() {
+                    let msg = if !out.stderr.trim().is_empty() {
+                        out.stderr.trim().chars().take(400).collect()
+                    } else {
+                        String::from_utf8_lossy(&out.body)
+                            .chars()
+                            .take(300)
+                            .collect()
+                    };
+                    state.meta.push_error_log(AppErrorLogEntry {
+                        timestamp_ms: now_ms(),
+                        app_slug: app.slug.clone(),
+                        revision_seq: rev.seq,
+                        source: "wasi_5xx".to_owned(),
+                        method: method.to_string(),
+                        path: path.clone(),
+                        status: status_u16,
+                        message: msg,
+                    });
+                }
                 state.meta.push_runtime_log(
                     &app.slug,
                     AppRuntimeLogEntry {
@@ -2244,7 +2564,7 @@ async fn serve_tenant_request(
                         revision_seq: rev.seq,
                         method: method.to_string(),
                         path,
-                        status: out.status.as_u16(),
+                        status: status_u16,
                         duration_ms: out.duration_ms,
                         stderr: out.stderr,
                     },
@@ -2261,6 +2581,21 @@ async fn serve_tenant_request(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(err) => {
+                let (http_code, err_source) = if err.code == "E_TIMEOUT" {
+                    (StatusCode::GATEWAY_TIMEOUT, "wasi_timeout")
+                } else {
+                    (StatusCode::BAD_GATEWAY, "wasi_trap")
+                };
+                state.meta.push_error_log(AppErrorLogEntry {
+                    timestamp_ms: now_ms(),
+                    app_slug: app.slug.clone(),
+                    revision_seq: rev.seq,
+                    source: err_source.to_owned(),
+                    method: method.to_string(),
+                    path: path.clone(),
+                    status: http_code.as_u16(),
+                    message: err.message.chars().take(400).collect(),
+                });
                 state.meta.push_runtime_log(
                     &app.slug,
                     AppRuntimeLogEntry {
@@ -2268,13 +2603,13 @@ async fn serve_tenant_request(
                         revision_seq: rev.seq,
                         method: method.to_string(),
                         path,
-                        status: 502,
+                        status: http_code.as_u16(),
                         duration_ms: 0,
                         stderr: err.message.clone(),
                     },
                 );
                 return (
-                    StatusCode::BAD_GATEWAY,
+                    http_code,
                     Json(serde_json::json!({
                         "ok": false,
                         "error": err,

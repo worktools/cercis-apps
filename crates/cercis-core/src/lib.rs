@@ -529,6 +529,59 @@ pub struct AppRuntimeLogEntry {
     pub stderr: String,
 }
 
+/// Aggregated error event from WASI 5xx responses, WASI guest traps, or frontend JS telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppErrorLogEntry {
+    pub timestamp_ms: i64,
+    pub app_slug: String,
+    pub revision_seq: u64,
+    /// `"wasi_5xx"`, `"wasi_trap"`, `"wasi_timeout"`, or `"client_js"`.
+    pub source: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub message: String,
+}
+
+/// Return `true` when a UnionID query string contains only read-only (`from ...`) pipelines
+/// and no DDL or data-mutation statements (`insert`, `update`, `delete`, `drop`, `truncate`, `table`, `type`).
+pub fn is_read_only_unid_query(query: &str) -> bool {
+    let mut has_statement = false;
+    for raw_line in query.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("--")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+        {
+            continue;
+        }
+        has_statement = true;
+        for segment in trimmed.split('|') {
+            let first = segment
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                first.as_str(),
+                "insert"
+                    | "update"
+                    | "delete"
+                    | "drop"
+                    | "truncate"
+                    | "table"
+                    | "type"
+                    | "create"
+                    | "alter"
+            ) {
+                return false;
+            }
+        }
+    }
+    has_statement
+}
+
 /// Project manifest (`cercis.cirru` or `cercis.toml`) placed in an application repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CercisManifest {
@@ -1123,6 +1176,14 @@ mod tests {
         let hash = hash_password("correct-horse-battery").unwrap();
         assert!(verify_password("correct-horse-battery", &hash));
         assert!(!verify_password("wrong-password", &hash));
+
+        assert!(is_read_only_unid_query("from notes | sort -id"));
+        assert!(!is_read_only_unid_query("insert notes $row"));
+        assert!(!is_read_only_unid_query("from notes | delete"));
+        assert!(!is_read_only_unid_query("drop table notes"));
+        assert!(!is_read_only_unid_query(
+            "update notes | set {title = \"x\"}"
+        ));
     }
 
     #[test]

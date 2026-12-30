@@ -35,6 +35,16 @@ enum ManifestFormatArg {
     Toml,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum InitTemplateArg {
+    /// Only write `cercis.cirru` (or `cercis.toml`) in an existing directory.
+    Minimal,
+    /// Self-contained static SPA pre-wired with `/_cercis/auth/ui` login + QR handoff + error telemetry.
+    StaticSpa,
+    /// Complete Calcit full-stack CRUD project (Respo + `wasi:http/proxy@0.2` + UnionID migrations + `tests/*.cirru`).
+    CalcitFullstack,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum AppAuthModeArg {
     None,
@@ -137,7 +147,7 @@ enum Commands {
     Whoami,
     /// Remove the stored token for the selected profile.
     Logout,
-    /// Initialize a `cercis.cirru` (default) or `cercis.toml` manifest in a local project directory.
+    /// Initialize a project directory with `cercis.cirru` and optional full-stack / SPA starter template.
     Init {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -146,6 +156,9 @@ enum Commands {
         /// Manifest file format (`cirru` writes `cercis.cirru`, `toml` writes `cercis.toml`).
         #[arg(long, value_enum, default_value = "cirru")]
         manifest_format: ManifestFormatArg,
+        /// Optional starter project template (`minimal`, `static-spa`, or `calcit-fullstack`).
+        #[arg(long, value_enum, default_value = "minimal")]
+        template: InitTemplateArg,
     },
     /// Manage applications.
     App {
@@ -252,6 +265,17 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
+    /// Inspect aggregated WASI 5xx/trap/timeout and frontend JS errors (single app or across all apps).
+    Errors {
+        slug: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Inspect or query an application's production or CoW preview UnionID database.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// List or decide promote approval requests.
     Approvals {
         #[command(subcommand)]
@@ -337,6 +361,32 @@ enum RevCommand {
     Delete {
         slug: String,
         seq: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DbCommand {
+    /// List user tables and row counts in an app's production or CoW preview database.
+    Tables {
+        slug: String,
+        #[arg(long)]
+        revision: Option<u64>,
+    },
+    /// Run a UnionID query against an app's database (read-only by default; pass `--write` for mutations).
+    Query {
+        slug: String,
+        query: String,
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Explicitly permit write or DDL statements (`Owner` / `Admin` only, audited).
+        #[arg(long)]
+        write: bool,
+    },
+    /// List end-users registered via `/_cercis/auth/*` (`_cercis_auth_users`) for an application.
+    Users {
+        slug: String,
+        #[arg(long)]
+        revision: Option<u64>,
     },
 }
 
@@ -772,6 +822,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             dir,
             slug,
             manifest_format,
+            template,
         } => {
             fs::create_dir_all(dir).map_err(|e| format!("create '{}': {e}", dir.display()))?;
             let inferred_slug = slug.clone().unwrap_or_else(|| {
@@ -790,77 +841,40 @@ async fn run(cli: Cli) -> Result<(), String> {
                     dir.display()
                 ));
             }
+            let manifest_obj = build_template_manifest(&inferred_slug, *template);
             let (manifest_path, content) = match manifest_format {
-                ManifestFormatArg::Cirru => {
-                    let manifest = CercisManifest {
-                        app: ManifestAppSection {
-                            slug: inferred_slug.clone(),
-                            name: Some(inferred_slug.clone()),
-                            api_prefix: "/api/".into(),
-                        },
-                        build: ManifestBuildSection {
-                            frontend_cmd: Some(
-                                "calcit calcit.cirru --entry web js && npx vite build".into(),
-                            ),
-                            frontend_dir: Some("dist".into()),
-                            wasm_cmd: Some(
-                                "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm".into(),
-                            ),
-                            wasm_file: Some("build/program.wasm".into()),
-                            migrations_dir: Some("migrations".into()),
-                            migration_file: None,
-                        },
-                        test: ManifestTestSection {
-                            local_cmd: Some("calcit calcit.cirru --check-only".into()),
-                            health_path: Some("/api/health".into()),
-                            expect_status: Some(200),
-                            smoke_cmd: None,
-                            scenarios_dir: Some("tests".into()),
-                        },
-                        auth: ManifestAuthSection::default(),
-                        runtime: ManifestRuntimeSection::default(),
-                    };
-                    (
-                        cirru_path,
-                        manifest.to_cirru_edn().map_err(|e| e.to_string())?,
-                    )
-                }
+                ManifestFormatArg::Cirru => (
+                    cirru_path,
+                    manifest_obj.to_cirru_edn().map_err(|e| e.to_string())?,
+                ),
                 ManifestFormatArg::Toml => (
                     toml_path,
-                    format!(
-                        r#"[app]
-slug = "{inferred_slug}"
-name = "{inferred_slug}"
-api_prefix = "/api/"
-
-[build]
-frontend_cmd = "calcit calcit.cirru --entry web js && npx vite build"
-frontend_dir = "dist"
-wasm_cmd = "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm"
-wasm_file = "build/program.wasm"
-migrations_dir = "migrations"
-
-[test]
-local_cmd = "calcit calcit.cirru --check-only"
-health_path = "/api/health"
-expect_status = 200
-
-[runtime]
-allowed_egress_origins = []
-"#
-                    ),
+                    toml::to_string_pretty(&manifest_obj)
+                        .unwrap_or_else(|_| format!("[app]\nslug = \"{inferred_slug}\"\n")),
                 ),
             };
             fs::write(&manifest_path, content)
                 .map_err(|e| format!("write '{}': {e}", manifest_path.display()))?;
+            let extra_files = scaffold_init_template(dir, &inferred_slug, *template)?;
+            let tpl_name = match template {
+                InitTemplateArg::Minimal => "minimal",
+                InitTemplateArg::StaticSpa => "static-spa",
+                InitTemplateArg::CalcitFullstack => "calcit-fullstack",
+            };
             print_output(
                 format,
                 &serde_json::json!({
                     "ok": true,
                     "manifest": manifest_path,
                     "slug": inferred_slug,
+                    "template": tpl_name,
+                    "files_created": extra_files,
                 }),
-                &format!("initialized {}", manifest_path.display()),
+                &format!(
+                    "initialized {} (template: {tpl_name}, {} starter files)",
+                    manifest_path.display(),
+                    extra_files.len() + 1
+                ),
             );
         }
 
@@ -1633,6 +1647,109 @@ allowed_egress_origins = []
             );
         }
 
+        Commands::Errors { slug, limit } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            let url = match slug {
+                Some(s) => format!("/api/v1/apps/{s}/errors?limit={limit}"),
+                None => format!("/api/v1/errors?limit={limit}"),
+            };
+            let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
+            let mut lines = Vec::new();
+            if let Some(entries) = res["errors"].as_array() {
+                for e in entries {
+                    let app_s = e["app_slug"].as_str().unwrap_or("-");
+                    let rev = e["revision_seq"].as_u64().unwrap_or(0);
+                    let src = e["source"].as_str().unwrap_or("-");
+                    let m = e["method"].as_str().unwrap_or("-");
+                    let p = e["path"].as_str().unwrap_or("-");
+                    let st = e["status"].as_u64().unwrap_or(0);
+                    let msg = e["message"].as_str().unwrap_or("").trim();
+                    lines.push(format!("[{app_s} r{rev}] ({src}) {m} {p} -> {st}\n  {msg}"));
+                }
+            }
+            print_output(
+                format,
+                &res,
+                &if lines.is_empty() {
+                    "no recent errors".into()
+                } else {
+                    lines.join("\n")
+                },
+            );
+        }
+
+        Commands::Db { command } => {
+            let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
+            match command {
+                DbCommand::Tables { slug, revision } => {
+                    let url = match revision {
+                        Some(seq) => format!("/api/v1/apps/{slug}/db/tables?revision={seq}"),
+                        None => format!("/api/v1/apps/{slug}/db/tables"),
+                    };
+                    let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
+                    let db_name = res["db_name"].as_str().unwrap_or("-");
+                    let mut lines = vec![format!("database: {db_name}")];
+                    if let Some(tables) = res["tables"].as_array() {
+                        if tables.is_empty() {
+                            lines.push("  (no user tables)".into());
+                        }
+                        for t in tables {
+                            let name = t["name"].as_str().unwrap_or("-");
+                            let rows = t["rows"].as_u64().unwrap_or(0);
+                            lines.push(format!("  {name:<28} {rows} row(s)"));
+                        }
+                    }
+                    print_output(format, &res, &lines.join("\n"));
+                }
+                DbCommand::Query {
+                    slug,
+                    query,
+                    revision,
+                    write,
+                } => {
+                    let res = auth
+                        .api_json(
+                            reqwest::Method::POST,
+                            &format!("/api/v1/apps/{slug}/db/query"),
+                            Some(serde_json::json!({
+                                "query": query,
+                                "revision": revision,
+                                "allow_write": write,
+                            })),
+                        )
+                        .await?;
+                    let pretty = serde_json::to_string_pretty(&res["result"]).unwrap_or_default();
+                    print_output(format, &res, &pretty);
+                }
+                DbCommand::Users { slug, revision } => {
+                    let url = match revision {
+                        Some(seq) => format!("/api/v1/apps/{slug}/auth-users?revision={seq}"),
+                        None => format!("/api/v1/apps/{slug}/auth-users"),
+                    };
+                    let res = auth.api_json(reqwest::Method::GET, &url, None).await?;
+                    let mut lines = Vec::new();
+                    if let Some(users) = res["users"].as_array() {
+                        for u in users {
+                            let id = u["id"].as_str().unwrap_or("-");
+                            let uname = u["username"].as_str().unwrap_or("-");
+                            let role = u["role"].as_str().unwrap_or("-");
+                            let email = u["email"].as_str().unwrap_or("");
+                            lines.push(format!("{uname:<20} role={role:<8} id={id}  {email}"));
+                        }
+                    }
+                    print_output(
+                        format,
+                        &res,
+                        &if lines.is_empty() {
+                            "no registered app users".into()
+                        } else {
+                            lines.join("\n")
+                        },
+                    );
+                }
+            }
+        }
+
         Commands::Approvals { command } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
             match command {
@@ -1670,6 +1787,187 @@ allowed_egress_origins = []
         }
     }
     Ok(())
+}
+
+fn build_template_manifest(slug: &str, template: InitTemplateArg) -> CercisManifest {
+    match template {
+        InitTemplateArg::StaticSpa => CercisManifest {
+            app: ManifestAppSection {
+                slug: slug.to_owned(),
+                name: Some(slug.to_owned()),
+                api_prefix: "/api/".into(),
+            },
+            build: ManifestBuildSection {
+                frontend_cmd: None,
+                frontend_dir: Some("dist".into()),
+                wasm_cmd: None,
+                wasm_file: None,
+                migrations_dir: None,
+                migration_file: None,
+            },
+            test: ManifestTestSection {
+                local_cmd: None,
+                health_path: Some("/".into()),
+                expect_status: Some(200),
+                smoke_cmd: None,
+                scenarios_dir: Some("tests".into()),
+            },
+            auth: ManifestAuthSection {
+                mode: AppAuthMode::CercisUsers,
+                allow_signup: true,
+                protect_api: AppApiProtect::Optional,
+            },
+            runtime: ManifestRuntimeSection::default(),
+        },
+        InitTemplateArg::Minimal | InitTemplateArg::CalcitFullstack => CercisManifest {
+            app: ManifestAppSection {
+                slug: slug.to_owned(),
+                name: Some(slug.to_owned()),
+                api_prefix: "/api/".into(),
+            },
+            build: ManifestBuildSection {
+                frontend_cmd: Some(
+                    "mkdir -p dist/js-out && calcit --emit-path dist/js-out calcit.cirru --entry web js && cp index.html main.mjs dist/".into(),
+                ),
+                frontend_dir: Some("dist".into()),
+                wasm_cmd: Some(
+                    "calcit calcit.cirru wasi --world http --entry http --output build/program.wasm".into(),
+                ),
+                wasm_file: Some("build/program.wasm".into()),
+                migrations_dir: Some("migrations".into()),
+                migration_file: None,
+            },
+            test: ManifestTestSection {
+                local_cmd: Some("calcit calcit.cirru --check-only".into()),
+                health_path: Some("/api/health".into()),
+                expect_status: Some(200),
+                smoke_cmd: None,
+                scenarios_dir: Some("tests".into()),
+            },
+            auth: ManifestAuthSection {
+                mode: if template == InitTemplateArg::CalcitFullstack {
+                    AppAuthMode::CercisUsers
+                } else {
+                    AppAuthMode::None
+                },
+                allow_signup: true,
+                protect_api: if template == InitTemplateArg::CalcitFullstack {
+                    AppApiProtect::Required
+                } else {
+                    AppApiProtect::Optional
+                },
+            },
+            runtime: ManifestRuntimeSection::default(),
+        },
+    }
+}
+
+fn scaffold_init_template(
+    dir: &Path,
+    slug: &str,
+    template: InitTemplateArg,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    let write_one = |rel: &str, content: &str, out: &mut Vec<String>| -> Result<(), String> {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create '{}': {e}", parent.display()))?;
+        }
+        if !p.exists() {
+            fs::write(&p, content).map_err(|e| format!("write '{}': {e}", p.display()))?;
+            out.push(rel.to_owned());
+        }
+        Ok(())
+    };
+
+    match template {
+        InitTemplateArg::Minimal => {}
+        InitTemplateArg::StaticSpa => {
+            let html = format!(
+                r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{slug} · Cercis SPA</title>
+  <style>
+    body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:24px}}
+    .card{{max-width:560px;margin:24px auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px}}
+    button{{padding:8px 14px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}
+  </style>
+</head>
+<body>
+  <div class="card" id="box">正在检查登录状态...</div>
+  <script>
+    window.addEventListener("error", (e) => {{
+      fetch("/_cercis/telemetry/error", {{
+        method: "POST",
+        headers: {{"content-type":"application/json"}},
+        body: JSON.stringify({{ message: String(e.message || e), path: location.pathname }}),
+      }}).catch(() => {{}});
+    }});
+    (async () => {{
+      const tok = localStorage.getItem("cercis_app_token");
+      if (!tok) {{ location.replace("/_cercis/auth/ui?next=/"); return; }}
+      const res = await fetch("/_cercis/auth/me", {{ headers: {{ Authorization: "Bearer " + tok }} }}).then(r => r.json());
+      if (!res.ok) {{ localStorage.removeItem("cercis_app_token"); location.replace("/_cercis/auth/ui?next=/"); return; }}
+      document.getElementById("box").innerHTML =
+        `<h2>欢迎，${{res.user.username}}</h2><p>已通过 <code>/_cercis/auth</code> 登录 <strong>{slug}</strong>。</p>` +
+        `<button onclick="location.href='/_cercis/auth/ui'">手机扫码登录 / 账号中心</button>`;
+    }})();
+  </script>
+</body>
+</html>"#
+            );
+            write_one("dist/index.html", &html, &mut created)?;
+            write_one(
+                "tests/01-smoke.cirru",
+                "\n{}\n  :name \"|static SPA & hosted auth UI smoke\"\n  :steps $ []\n    {} (:name \"|index page loads\")\n      :method |GET\n      :path |/\n      :expect-status 200\n    {} (:name \"|hosted auth UI loads\")\n      :method |GET\n      :path |/_cercis/auth/ui\n      :expect-status 200\n",
+                &mut created,
+            )?;
+        }
+        InitTemplateArg::CalcitFullstack => {
+            write_one(
+                "deps.cirru",
+                include_str!("../../../examples/calcit-fullstack-notes/deps.cirru"),
+                &mut created,
+            )?;
+            write_one(
+                "calcit.cirru",
+                include_str!("../../../examples/calcit-fullstack-notes/calcit.cirru"),
+                &mut created,
+            )?;
+            write_one(
+                "index.html",
+                include_str!("../../../examples/calcit-fullstack-notes/index.html"),
+                &mut created,
+            )?;
+            write_one(
+                "main.mjs",
+                include_str!("../../../examples/calcit-fullstack-notes/main.mjs"),
+                &mut created,
+            )?;
+            write_one(
+                "migrations/001_init.unid",
+                include_str!("../../../examples/calcit-fullstack-notes/migrations/001_init.unid"),
+                &mut created,
+            )?;
+            write_one(
+                "migrations/002_note_details.unid",
+                include_str!(
+                    "../../../examples/calcit-fullstack-notes/migrations/002_note_details.unid"
+                ),
+                &mut created,
+            )?;
+            write_one(
+                "tests/01-notes-crud.cirru",
+                include_str!("../../../examples/calcit-fullstack-notes/tests/01-notes-crud.cirru"),
+                &mut created,
+            )?;
+        }
+    }
+    Ok(created)
 }
 
 fn print_output(format: OutputFormat, json_val: &serde_json::Value, human_text: &str) {

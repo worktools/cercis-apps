@@ -10,10 +10,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cercis_core::{
-    ApiTokenRecord, AppApiProtect, AppAuthMode, AppMemberRecord, AppMemberRole, AppRecord,
-    AppRuntimeLogEntry, ApprovalRequestRecord, ApprovalStatus, AuditLogRecord, CercisError,
-    CliDeviceAuthStatus, CliDeviceSessionRecord, Result, RevisionRecord, RevisionStatus,
-    UserRecord, UserRole, now_ms,
+    ApiTokenRecord, AppApiProtect, AppAuthMode, AppErrorLogEntry, AppMemberRecord, AppMemberRole,
+    AppRecord, AppRuntimeLogEntry, ApprovalRequestRecord, ApprovalStatus, AuditLogRecord,
+    CercisError, CliDeviceAuthStatus, CliDeviceSessionRecord, Result, RevisionRecord,
+    RevisionStatus, UserRecord, UserRole, now_ms,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::Serialize;
@@ -37,6 +37,7 @@ const MAX_RUNTIME_LOGS_PER_APP: usize = 200;
 pub struct PlatformMetaStore {
     db: Arc<Database>,
     runtime_logs: Arc<Mutex<BTreeMap<String, VecDeque<AppRuntimeLogEntry>>>>,
+    error_logs: Arc<Mutex<VecDeque<AppErrorLogEntry>>>,
 }
 
 pub struct NewAppInput<'a> {
@@ -85,6 +86,7 @@ impl PlatformMetaStore {
         Ok(Self {
             db: Arc::new(db),
             runtime_logs: Arc::new(Mutex::new(BTreeMap::new())),
+            error_logs: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -950,6 +952,30 @@ impl PlatformMetaStore {
             .rev()
             .filter(|e| revision_seq.is_none_or(|seq| e.revision_seq == seq))
             .take(limit.min(MAX_RUNTIME_LOGS_PER_APP))
+            .cloned()
+            .collect()
+    }
+
+    pub fn push_error_log(&self, entry: AppErrorLogEntry) {
+        let mut ring = self
+            .error_logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ring.len() >= 500 {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+
+    pub fn list_error_logs(&self, app_slug: Option<&str>, limit: usize) -> Vec<AppErrorLogEntry> {
+        let ring = self
+            .error_logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ring.iter()
+            .rev()
+            .filter(|e| app_slug.is_none_or(|slug| e.app_slug == slug))
+            .take(limit.min(500))
             .cloned()
             .collect()
     }

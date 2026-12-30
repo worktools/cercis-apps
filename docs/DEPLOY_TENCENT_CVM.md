@@ -117,9 +117,15 @@ sudo systemctl enable --now unionid-hub cercis-apps
 
 4. 加载 `deploy/caddy/Caddyfile`（或等价 Nginx 配置），将 `cercis.topix.im`、`apps.topix.im` 与 `*.apps.topix.im` 反向代理至 `127.0.0.1:7900`（透传 `Host` 头），`cercis-apps.service` 通过 `--console-hosts cercis.topix.im,apps.topix.im` 同时识别两个控制台域名。
 
-## 4. 定时备份
+## 4. 定时备份（每小时运行，按天保留最近 3 份）
 
-将 `deploy/scripts/backup-cron.sh` 加入 root / 运维账号 crontab（每小时归档最近变更，按天保留最近 3 份快照）：
+- **k3s 部署**：直接应用内置 `CronJob`（每小时 `:15` 将 `/data/cercis` 原子归档至宿主机 `/data/cercis-backups/daily/cercis-YYYYMMDD.tar.gz`，每天保留最新 1 份、最多保留 3 天）：
+
+```bash
+kubectl apply -f deploy/k3s/backup-cronjob.yaml
+```
+
+- **systemd 部署**：将 `deploy/scripts/backup-cron.sh` 加入 root / 运维账号 crontab：
 
 ```cron
 15 * * * * /opt/cercis-apps/deploy/scripts/backup-cron.sh /data/cercis /data/cercis-backups >> /var/log/cercis-backup.log 2>&1

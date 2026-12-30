@@ -83,35 +83,47 @@
         'comp-app-row $ %{} 'CodeEntry $ :code
           quote $ defn comp-app-row (item selected?)
             fn-type $ Fn AppSummary Bool $ -> Element
-            div
-              {} (:class-name |card)
-                :style $ if selected?
-                  {} $ :border-color |#2563eb
-                  {}
+            let
+                auth-on? $ = (:auth-mode item) |cercis_users
               div
-                {} $ :class-name |between
-                div
-                  {} $ :class-name |row
-                  span
-                    {} $ :style $ {} (:font-weight |700)
-                    <> $ :slug item
-                  span
-                    {} $ :class-name "|badge badge-ok"
-                    <> $ str "|active: " $ :active-rev item
-                  span
-                    {} $ :class-name |badge
-                    <> $ str "|db: " $ :prod-db item
-                div
-                  {} $ :class-name |row
-                  a
+                {} (:class-name |card)
+                  :style $ if selected?
+                    {} $ :border-color |#2563eb
                     {}
-                      :href $ :active-url item
-                      :target |_blank
-                    <> "|打开线上地址 ↗"
-                  button
-                    {} $ :on-click $ on-op
-                      ConsoleOp :select-app $ :slug item
-                    <> $ if selected? "|当前查看" "|查看快照与日志"
+                div
+                  {} $ :class-name |between
+                  div
+                    {} $ :class-name |row
+                    span
+                      {} $ :style $ {} (:font-weight |700)
+                      <> $ :slug item
+                    span
+                      {} $ :class-name "|badge badge-ok"
+                      <> $ str "|active: " $ :active-rev item
+                    span
+                      {} $ :class-name $ if auth-on? "|badge badge-primary" |badge
+                      <> $ if auth-on?
+                        str "|auth: cercis_users (" (:protect-api item) "|)"
+                        , "|auth: public"
+                  div
+                    {} $ :class-name |row
+                    a
+                      {}
+                        :href $ :active-url item
+                        :target |_blank
+                      <> "|线上地址 ↗"
+                    button
+                      {} $ :on-click $ on-op (ConsoleOp :toggle-app-auth item)
+                      <> $ if auth-on? "|切为公开" "|开启应用鉴权"
+                    button
+                      {} $ :on-click $ on-op
+                        ConsoleOp :rollback-app $ :slug item
+                      <> "|回滚"
+                    button
+                      {}
+                        :class-name $ if selected? |primary |
+                        :on-click $ on-op $ ConsoleOp :select-app (:slug item)
+                      <> $ if selected? "|当前查看" "|查看快照与报错"
         'comp-auth-card $ %{} 'CodeEntry $ :code
           quote $ defn comp-auth-card (store)
             fn-type $ Fn ConsoleStore (-> Element) (:features :js-ffi)
@@ -209,7 +221,7 @@
                         <> "|CLI + WebMCP 协同控制台"
                       div
                         {} $ :class-name |muted
-                        <> "|日常部署与验证：`cercis login` → `cercis deploy` → `cercis verify` → `cercis promote`；页面内已挂载 7 个 WebMCP Agent 工具。"
+                        <> "|日常流：`cercis login` → `cercis deploy` → `cercis verify` → `cercis promote`；面板可直接切鉴权、看报错与一键上线/回滚。"
                     button
                       {} $ :on-click $ on-op (ConsoleOp :refresh)
                       <> "|刷新状态"
@@ -217,7 +229,7 @@
                   .empty? $ :apps store
                   div
                     {} $ :class-name |card
-                    <> "|暂无应用。在终端运行 `cercis app create <slug>` 或通过浏览器 WebMCP 调用 `cercis_create_app` 创建。"
+                    <> "|暂无应用。在终端运行 `cercis init my-app --template calcit-fullstack && cercis deploy --create-if-missing` 创建。"
                   keyed-> ({})
                     .map (:apps store)
                       fn (a)
@@ -246,7 +258,27 @@
                             fn (r)
                               keyed-element
                                 str $ :seq r
-                                comp-rev-row r
+                                comp-rev-row slug r
+                      div
+                        {} $ :style $ {} (:font-weight |700) (:margin-top |14px) (:margin-bottom |6px) (:color |#b91c1c)
+                        <> "|最近报错聚合（WASI 5xx / Trap / 前端异常）"
+                      if
+                        .empty? $ :errors store
+                        div
+                          {} $ :class-name |muted
+                          <> "|无近期报错"
+                        keyed-> ({})
+                          .map (:errors store)
+                            fn (e)
+                              keyed-element
+                                str (:rev e) |- (:path e) |- $ :message e
+                                div
+                                  {} $ :style $ {} (:padding "|6px 10px") (:margin-bottom |6px) (:border-radius |8px) (:background |#fef2f2) (:font-size |12.5px) (:color |#991b1b)
+                                  <> $ str |[r
+                                    str $ :rev e
+                                    , "| " (:source e) "|] " (:method e) "| " (:path e) "| -> "
+                                      str $ :status e
+                                      , "| · " $ :message e
                       div
                         {} $ :style $ {} (:font-weight |700) (:margin-top |14px) (:margin-bottom |6px)
                         <> "|最近 WASI 运行日志"
@@ -254,50 +286,70 @@
                         .empty? $ :logs store
                         div
                           {} $ :class-name |muted
-                          <> "|暂无请求日志"
-                        pre
-                          {} $ :style $ {} (:background |#0f172a) (:color |#e2e8f0) (:padding |10px) (:border-radius |8px) (:font-size |12px) (:overflow-x |auto) (:margin |0)
-                          <> $ .join-string
-                            .map (:logs store)
-                              fn (l)
-                                str |[r
-                                  str $ :rev l
-                                  , "|] " (:method l) "| " (:path l) "| -> "
-                                    str $ :status l
-                                    , "| ("
-                                      str $ :duration-ms l
-                                      , "|ms)" $ if
-                                        .empty? $ :stderr l
-                                        , | $ str "|\n  stderr: " (:stderr l)
-                            , "|\n"
+                          <> "|暂无运行请求日志"
+                        keyed-> ({})
+                          .map (:logs store)
+                            fn (l)
+                              keyed-element
+                                str (:rev l) |- (:path l) |- $ :duration-ms l
+                                div
+                                  {} $ :style $ {} (:padding "|4px 0") (:font-size |12.5px) (:font-family |ui-monospace,monospace)
+                                  <> $ str |[r
+                                    str $ :rev l
+                                    , "|] " (:method l) "| " (:path l) "| -> "
+                                      str $ :status l
+                                      , "| ("
+                                        str $ :duration-ms l
+                                        , "|ms)"
         'comp-rev-row $ %{} 'CodeEntry $ :code
-          quote $ defn comp-rev-row (r)
-            fn-type $ Fn RevSummary $ -> Element
-            div
-              {}
-                :style $ {} (:padding "|8px 0") (:border-bottom "|1px solid #f1f5f9")
-                :class-name |between
+          quote $ defn comp-rev-row (slug r)
+            fn-type $ Fn String RevSummary $ -> Element
+            let
+                is-active $ = (:status r) |active
               div
-                {} $ :class-name |row
-                span
-                  {} $ :style $ {} (:font-weight |600)
-                  <> $ str |r $ str (:seq r)
-                span
-                  {} $ :class-name $ if
-                    = (:status r) |active
-                    , "|badge badge-ok" |badge
-                  <> $ :status r
-                span
-                  {} $ :class-name "|badge badge-primary"
-                  <> $ str "|CoW: " $ :clone-mode r
-                span
-                  {} $ :class-name |muted
-                  <> $ :summary r
-              a
                 {}
-                  :href $ :preview-url r
-                  :target |_blank
-                <> "|预览分支 ↗"
+                  :style $ {} (:padding "|8px 0") (:border-bottom "|1px solid #f1f5f9")
+                  :class-name |between
+                div
+                  {} $ :class-name |row
+                  span
+                    {} $ :style $ {} (:font-weight |600)
+                    <> $ str |r $ str (:seq r)
+                  span
+                    {} $ :class-name $ if is-active "|badge badge-ok" |badge
+                    <> $ :status r
+                  span
+                    {} $ :class-name "|badge badge-primary"
+                    <> $ str "|CoW: " $ :clone-mode r
+                  if (:verified? r)
+                    span
+                      {} $ :class-name "|badge badge-ok"
+                      <> "|✓ verified"
+                    span $ {}
+                  span
+                    {} $ :class-name |muted
+                    <> $ :summary r
+                div
+                  {} $ :class-name |row
+                  a
+                    {}
+                      :href $ :preview-url r
+                      :target |_blank
+                    <> "|预览分支 ↗"
+                  if is-active
+                    span $ {}
+                    button
+                      {} (:class-name |primary)
+                        :style $ {} (:padding "|4px 10px") (:font-size |12px)
+                        :on-click $ on-op $ ConsoleOp :promote-rev slug (:seq r)
+                      <> "|上线"
+                  if is-active
+                    span $ {}
+                    button
+                      {}
+                        :style $ {} (:padding "|4px 10px") (:font-size |12px) (:color |#b91c1c)
+                        :on-click $ on-op $ ConsoleOp :delete-rev slug (:seq r)
+                      <> "|删预览"
         'comp-root $ %{} 'CodeEntry
           :code $ quote $ defcomp comp-root (store on-refresh!)
             let
@@ -380,6 +432,7 @@
               :features :io :js-ffi :state
             ajax/get-json! (str |/api/v1/apps/ slug)
               fn (res)
+                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                 match res
                   (:err _e) (on-done!)
                   (:ok doc)
@@ -398,25 +451,45 @@
                               assoc :selected-slug $ Some slug
                               assoc :revisions revs
                         _ &unit
-                      ajax/get-json! (str |/api/v1/apps/ slug |/logs?limit=20)
-                        fn (lres)
+                      ajax/get-json! (str |/api/v1/apps/ slug |/errors?limit=15)
+                        fn (eres)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           do
-                            match lres
-                              (:ok ldoc)
-                                match ldoc
-                                  (:object lm)
+                            match eres
+                              (:ok edoc)
+                                match edoc
+                                  (:object em)
                                     let
-                                        logs $ match (.get lm |logs)
-                                          (:some lv)
-                                            match lv
-                                              (:array arr)
-                                                parse-logs-loop arr 0 (.len arr) ([])
+                                        errs $ match (.get em |errors)
+                                          (:some ev)
+                                            match ev
+                                              (:array earr)
+                                                parse-errors-loop earr 0 (.len earr) ([])
                                               _ $ []
                                           (:none) ([])
-                                      reset! *store $ assoc @*store :logs logs
+                                      reset! *store $ assoc @*store :errors errs
                                   _ &unit
-                              (:err _le) &unit
-                            on-done!
+                              (:err _ee) &unit
+                            ajax/get-json! (str |/api/v1/apps/ slug |/logs?limit=20)
+                              fn (lres)
+                                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                                do
+                                  match lres
+                                    (:ok ldoc)
+                                      match ldoc
+                                        (:object lm)
+                                          let
+                                              logs $ match (.get lm |logs)
+                                                (:some lv)
+                                                  match lv
+                                                    (:array arr)
+                                                      parse-logs-loop arr 0 (.len arr) ([])
+                                                    _ $ []
+                                                (:none) ([])
+                                            reset! *store $ assoc @*store :logs logs
+                                        _ &unit
+                                    (:err _le) &unit
+                                  on-done!
         'load-apps! $ %{} 'CodeEntry $ :code
           quote $ defn load-apps! (on-done!)
             fn-type $ Fn
@@ -514,7 +587,20 @@
                                 str |r $ str n
                               _ |none
                           (:none) |none
-                        item $ AppSummary :slug (jstr m |slug |-) :name (jstr m |name |-) :active-rev active-rev :active-url (jstr m |active_url |#) :prod-db $ jstr m |prod_db_name |-
+                        item $ AppSummary :slug (jstr m |slug |-) :name (jstr m |name |-) :active-rev active-rev :active-url (jstr m |active_url |#) :prod-db (jstr m |prod_db_name |-) :auth-mode (jstr m |auth_mode |none) :protect-api (jstr m |auth_protect_api |optional) :require-verified? $ jbool m |require_verified false
+                      recur arr (+ idx 1) total $ .append acc item
+                  _ $ recur arr (+ idx 1) total acc
+        'parse-errors-loop $ %{} 'CodeEntry $ :code
+          quote $ defn parse-errors-loop (arr idx total acc)
+            fn-type $ Fn (List JsonValue) Number Number (List ErrorItem)
+              -> $ List ErrorItem
+            if (>= idx total) acc $ match (.get arr idx)
+              (:none) acc
+              (:some elem)
+                match elem
+                  (:object m)
+                    let
+                        item $ ErrorItem :app-slug (jstr m |app_slug |-) :rev (jnum m |revision_seq 0) :source (jstr m |source |-) :method (jstr m |method |-) :path (jstr m |path |/) :status (jnum m |status 500) :message $ jstr m |message |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
         'parse-logs-loop $ %{} 'CodeEntry $ :code
@@ -540,7 +626,7 @@
                 match elem
                   (:object m)
                     let
-                        item $ RevSummary :seq (jnum m |seq 0) :status (jstr m |status |-) :summary (jstr m |summary |) :clone-mode (jstr m |clone_mode |-) :preview-url $ jstr m |preview_url |#
+                        item $ RevSummary :seq (jnum m |seq 0) :status (jstr m |status |-) :summary (jstr m |summary |) :clone-mode (jstr m |clone_mode |-) :preview-url (jstr m |preview_url |#) :verified? (jbool m |verified false) :verify-summary $ jstr m |verify_summary |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
         'read-event-value $ %{} 'CodeEntry $ :code
@@ -572,10 +658,44 @@
                     (:approve-cli code) (approve-cli-code! code render-app!)
                     (:select-app slug) (load-app-detail! slug render-app!)
                     (:refresh) (bootstrap! render-app!)
+                    (:promote-rev slug seq)
+                      ajax/post-json! (str |/api/v1/apps/ slug |/promote)
+                        JsonValue :object $ {} $ |revision_seq (JsonValue :number seq)
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          bootstrap! $ fn ()
+                            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
+                            load-app-detail! slug render-app!
+                    (:rollback-app slug)
+                      ajax/post-json! (str |/api/v1/apps/ slug |/rollback)
+                        JsonValue :object $ {}
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          bootstrap! $ fn ()
+                            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
+                            load-app-detail! slug render-app!
+                    (:delete-rev slug seq)
+                      ajax/delete-json!
+                        str |/api/v1/apps/ slug |/revisions/ $ str seq
+                        fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                          load-app-detail! slug render-app!
+                    (:toggle-app-auth app)
+                      let
+                          enable? $ not $ = (:auth-mode app) |cercis_users
+                          payload $ JsonValue :object $ {}
+                            |auth_mode $ JsonValue :string $ if enable? |cercis_users |none
+                            |auth_protect_api $ JsonValue :string $ if enable? |required |optional
+                        ajax/patch-json!
+                          str |/api/v1/apps/ $ :slug app
+                          , payload $ fn (_res)
+                            fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                            bootstrap! render-app!
                     (:logout)
                       ajax/post-json! |/api/v1/auth/logout
                         JsonValue :object $ {}
                         fn (_res)
+                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc (initial-store) :bootstrapping? false
                           render-app!
                     _ $ let
@@ -620,7 +740,7 @@
                       bootstrap! on-done!
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.main $ :require
-          app.schema :refer $ AppSummary CliAuthPrompt ConsoleOp ConsoleStore LogItem RevSummary UserInfo initial-store jbool jnum jstr
+          app.schema :refer $ AppSummary CliAuthPrompt ConsoleOp ConsoleStore ErrorItem LogItem RevSummary UserInfo initial-store jbool jnum jstr
           app.webmcp :refer $ use-cercis-webmcp
           js-ffi.ajax :as ajax
           js-ffi.browser :refer $ location-replace! location-snapshot
@@ -631,13 +751,13 @@
     'app.schema $ %{} 'FileEntry
       :defs $ {}
         'AppSummary $ %{} 'CodeEntry
-          :code $ quote $ defstruct AppSummary (:slug String) (:name String) (:active-rev String) (:active-url String) (:prod-db String)
+          :code $ quote $ defstruct AppSummary (:slug String) (:name String) (:active-rev String) (:active-url String) (:prod-db String) (:auth-mode String) (:protect-api String) (:require-verified? Bool)
           :schema $ quote StructDef
         'CliAuthPrompt $ %{} 'CodeEntry
           :code $ quote $ defstruct CliAuthPrompt (:user-code String) (:client-label String) (:status String)
           :schema $ quote StructDef
         'ConsoleOp $ %{} 'CodeEntry
-          :code $ quote $ defenum ConsoleOp (:set-username String) (:set-email String) (:set-password String) (:toggle-register) (:submit-auth) (:logout) (:approve-cli String) (:select-app String) (:refresh)
+          :code $ quote $ defenum ConsoleOp (:set-username String) (:set-email String) (:set-password String) (:toggle-register) (:submit-auth) (:logout) (:approve-cli String) (:select-app String) (:promote-rev String Number) (:rollback-app String) (:delete-rev String Number) (:toggle-app-auth AppSummary) (:refresh)
           :schema $ quote EnumDef
         'ConsoleStore $ %{} 'CodeEntry
           :code $ quote $ defstruct ConsoleStore (:bootstrapping? Bool) (:bootstrap-needed? Bool) (:register-mode? Bool)
@@ -651,12 +771,16 @@
             :selected-slug $ Option String
             :revisions $ List RevSummary
             :logs $ List LogItem
+            :errors $ List ErrorItem
+          :schema $ quote StructDef
+        'ErrorItem $ %{} 'CodeEntry
+          :code $ quote $ defstruct ErrorItem (:app-slug String) (:rev Number) (:source String) (:method String) (:path String) (:status Number) (:message String)
           :schema $ quote StructDef
         'LogItem $ %{} 'CodeEntry
           :code $ quote $ defstruct LogItem (:rev Number) (:method String) (:path String) (:status Number) (:duration-ms Number) (:stderr String)
           :schema $ quote StructDef
         'RevSummary $ %{} 'CodeEntry
-          :code $ quote $ defstruct RevSummary (:seq Number) (:status String) (:summary String) (:clone-mode String) (:preview-url String)
+          :code $ quote $ defstruct RevSummary (:seq Number) (:status String) (:summary String) (:clone-mode String) (:preview-url String) (:verified? Bool) (:verify-summary String)
           :schema $ quote StructDef
         'UserInfo $ %{} 'CodeEntry
           :code $ quote $ defstruct UserInfo (:username String) (:email String) (:role String)
@@ -664,7 +788,7 @@
         'initial-store $ %{} 'CodeEntry $ :code
           quote $ defn initial-store ()
             fn-type $ Fn $ -> ConsoleStore
-            ConsoleStore :bootstrapping? true :bootstrap-needed? false :register-mode? false :user None :username-draft | :email-draft | :password-draft | :notice | :cli-prompt None :apps ([]) :selected-slug None :revisions ([]) :logs $ []
+            ConsoleStore :bootstrapping? true :bootstrap-needed? false :register-mode? false :user None :username-draft | :email-draft | :password-draft | :notice | :cli-prompt None :apps ([]) :selected-slug None :revisions ([]) :logs ([]) :errors $ []
         'jbool $ %{} 'CodeEntry $ :code
           quote $ defn jbool (m key fallback)
             fn-type $ Fn (Map String JsonValue) String Bool $ -> Bool
@@ -708,6 +832,9 @@
               |active_revision $ JsonValue :string $ :active-rev a
               |active_url $ JsonValue :string $ :active-url a
               |prod_db $ JsonValue :string $ :prod-db a
+              |auth_mode $ JsonValue :string $ :auth-mode a
+              |protect_api $ JsonValue :string $ :protect-api a
+              |require_verified $ JsonValue :bool $ :require-verified? a
         'build-tools $ %{} 'CodeEntry $ :code
           quote $ defn build-tools (on-refresh!)
             fn-type $ Fn
@@ -856,6 +983,8 @@
               |summary $ JsonValue :string $ :summary r
               |clone_mode $ JsonValue :string $ :clone-mode r
               |preview_url $ JsonValue :string $ :preview-url r
+              |verified $ JsonValue :bool $ :verified? r
+              |verify_summary $ JsonValue :string $ :verify-summary r
         'use-cercis-webmcp $ %{} 'CodeEntry $ :code
           quote $ defn use-cercis-webmcp (store on-refresh!)
             fn-type $ Fn ConsoleStore

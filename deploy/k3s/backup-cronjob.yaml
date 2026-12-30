@@ -1,0 +1,61 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cercis-apps-backup
+  namespace: cercis-apps
+  labels:
+    app: cercis-apps-backup
+spec:
+  # Run hourly at :15 UTC; atomically updates today's daily archive (1 per day) and retains max 3 days.
+  schedule: "15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 7200
+      template:
+        metadata:
+          labels:
+            app: cercis-apps-backup
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: ghcr.io/worktools/cercis-apps:latest
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/bash
+                - -ec
+                - |
+                  DAILY_DIR="/data/cercis-backups/daily"
+                  mkdir -p "$DAILY_DIR"
+                  STAMP_DAY="$(date -u +%Y%m%d)"
+                  TMP_ARCHIVE="$DAILY_DIR/.cercis-${STAMP_DAY}.tar.gz.tmp"
+                  FINAL_ARCHIVE="$DAILY_DIR/cercis-${STAMP_DAY}.tar.gz"
+                  tar --exclude='lost+found' -czf "$TMP_ARCHIVE" -C /data/cercis .
+                  mv -f "$TMP_ARCHIVE" "$FINAL_ARCHIVE"
+                  ls -1t "$DAILY_DIR"/cercis-*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
+                  echo "backup ok: $FINAL_ARCHIVE ($(du -h "$FINAL_ARCHIVE" | cut -f1))"
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: cercis-data
+                  mountPath: /data/cercis
+                  readOnly: true
+                - name: cercis-backups
+                  mountPath: /data/cercis-backups
+          volumes:
+            - name: cercis-data
+              hostPath:
+                path: /data/cercis
+                type: Directory
+            - name: cercis-backups
+              hostPath:
+                path: /data/cercis-backups
+                type: DirectoryOrCreate

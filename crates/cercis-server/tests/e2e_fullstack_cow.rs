@@ -570,6 +570,37 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
     let prom_gated = run_cli(&["promote", "gated", "1"]);
     assert_eq!(prom_gated["promoted"], true);
 
+    // 5. Verify `cercis init --template static-spa` and `--template calcit-fullstack` scaffolding!
+    let spa_dir = tmp.path().join("init-spa");
+    let init_spa = run_cli(&[
+        "init",
+        spa_dir.to_str().unwrap(),
+        "--slug",
+        "spa-demo",
+        "--template",
+        "static-spa",
+    ]);
+    assert_eq!(init_spa["ok"], true);
+    assert_eq!(init_spa["template"], "static-spa");
+    assert!(spa_dir.join("cercis.cirru").is_file());
+    assert!(spa_dir.join("dist/index.html").is_file());
+
+    let fs_dir = tmp.path().join("init-fullstack");
+    let init_fs = run_cli(&[
+        "init",
+        fs_dir.to_str().unwrap(),
+        "--slug",
+        "fs-demo",
+        "--template",
+        "calcit-fullstack",
+    ]);
+    assert_eq!(init_fs["ok"], true);
+    assert_eq!(init_fs["template"], "calcit-fullstack");
+    assert!(fs_dir.join("cercis.cirru").is_file());
+    assert!(fs_dir.join("calcit.cirru").is_file());
+    assert!(fs_dir.join("migrations/001_init.unid").is_file());
+    assert!(fs_dir.join("tests/01-notes-crud.cirru").is_file());
+
     let _ = state_ref.run_gc_pass().await.unwrap();
 }
 
@@ -1141,6 +1172,52 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     assert_eq!(authed_notes["ok"], true);
     assert_eq!(authed_notes["notes"].as_array().unwrap().len(), 1);
 
+    // 7d-qr. Cross-device QR login handoff (`/_cercis/auth/qr/issue` -> single-use `/_cercis/auth/qr/claim`)!
+    let qr_issue: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/auth/qr/issue"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .bearer_auth(&app_user_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qr_issue["ok"], true, "qr_issue: {qr_issue}");
+    let qr_ticket = qr_issue["ticket"].as_str().unwrap().to_owned();
+    assert!(qr_ticket.starts_with("qr_"));
+    assert!(qr_issue["qr_svg"].as_str().unwrap().contains("<svg"));
+
+    let qr_claim: serde_json::Value = http
+        .get(format!(
+            "{cercis_url}/_cercis/auth/qr/claim?ticket={qr_ticket}&format=json"
+        ))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qr_claim["ok"], true, "qr_claim: {qr_claim}");
+    assert_eq!(qr_claim["username"], "enduser1");
+    let mobile_tok = qr_claim["token"].as_str().unwrap().to_owned();
+    assert!(mobile_tok.starts_with("cercis_u_"));
+    assert_ne!(mobile_tok, app_user_tok);
+
+    // Replaying the same single-use QR ticket MUST fail with 401 Unauthorized!
+    assert_eq!(
+        http.get(format!(
+            "{cercis_url}/_cercis/auth/qr/claim?ticket={qr_ticket}&format=json"
+        ))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     // 7e. Logout revokes the `cercis_u_...` token immediately.
     let logout_resp: serde_json::Value = http
         .post(format!("{cercis_url}/_cercis/auth/logout"))
@@ -1162,6 +1239,102 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+
+    // 8. Verify `cercis db tables|query|users` and `/_cercis/telemetry/error` -> `cercis errors`!
+    let run_real_cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(&cli_bin)
+            .args([
+                "--credentials-file",
+                creds_file.to_str().unwrap(),
+                "--format",
+                "json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cercis {:?} failed: stdout={}, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let db_tables = run_real_cli(&["db", "tables", "notes"]);
+    assert_eq!(db_tables["ok"], true);
+    assert!(
+        db_tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "notes" && t["rows"] == 1)
+    );
+
+    let db_query_ro = run_real_cli(&["db", "query", "notes", "from notes"]);
+    assert_eq!(db_query_ro["ok"], true);
+    assert_eq!(db_query_ro["read_only"], true);
+    assert_eq!(db_query_ro["result"]["rows"].as_array().unwrap().len(), 1);
+
+    // Write query without `--write` MUST be rejected by default!
+    let blocked_write = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "db",
+            "query",
+            "notes",
+            "delete notes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_write.status.success(),
+        "mutating UnionID query without --write must be blocked"
+    );
+
+    let db_users = run_real_cli(&["db", "users", "notes"]);
+    assert_eq!(db_users["ok"], true);
+    assert!(
+        db_users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["username"] == "enduser1")
+    );
+
+    // Frontend JS telemetry posts an uncaught error -> retrievable via `cercis errors notes`!
+    let telem_resp: serde_json::Value = http
+        .post(format!("{cercis_url}/_cercis/telemetry/error"))
+        .header("x-cercis-host", "notes.apps.topix.test")
+        .json(&serde_json::json!({
+            "message": "TypeError: simulated uncaught frontend failure",
+            "path": "/notes/42",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(telem_resp["ok"], true);
+
+    let errs_json = run_real_cli(&["errors", "notes"]);
+    assert_eq!(errs_json["ok"], true);
+    assert!(
+        errs_json["errors"].as_array().unwrap().iter().any(|e| {
+            e["source"] == "client_js"
+                && e["path"] == "/notes/42"
+                && e["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("simulated uncaught frontend failure")
+        }),
+        "expected client_js error in cercis errors output: {errs_json}"
     );
 
     let _ = unionid_child.kill();

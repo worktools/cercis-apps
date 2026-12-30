@@ -580,16 +580,33 @@ impl WasiHttpPool {
             out
         };
 
-        let hyper_resp = match rx.await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(code)) => {
+        let timeout_dur = self.inner.config.request_timeout;
+        let hyper_resp = match tokio::time::timeout(timeout_dur, rx).await {
+            Err(_) => {
+                guest_task.abort();
+                let stderr = collect_stderr();
+                let suffix = if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" (stderr: {})", stderr.trim())
+                };
+                return Err(CercisError::new(
+                    "E_TIMEOUT",
+                    format!(
+                        "WASI handler exceeded {}s execution timeout{suffix}",
+                        timeout_dur.as_secs()
+                    ),
+                ));
+            }
+            Ok(Ok(Ok(resp))) => resp,
+            Ok(Ok(Err(code))) => {
                 let _ = guest_task.await;
                 let stderr = collect_stderr();
                 return Err(CercisError::internal(format!(
                     "WASI handler returned transport error ({code:?}): {stderr}"
                 )));
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 let task_err = match guest_task.await {
                     Ok(Ok(())) => "guest exited without writing HTTP response".to_owned(),
                     Ok(Err(err)) => format!("{err:#}"),
@@ -609,10 +626,17 @@ impl WasiHttpPool {
 
         let status = hyper_resp.status();
         let headers = hyper_resp.headers().clone();
-        let collected = hyper_resp
-            .into_body()
-            .collect()
+        let collected = tokio::time::timeout(timeout_dur, hyper_resp.into_body().collect())
             .await
+            .map_err(|_| {
+                CercisError::new(
+                    "E_TIMEOUT",
+                    format!(
+                        "WASI response body stream timed out after {}s",
+                        timeout_dur.as_secs()
+                    ),
+                )
+            })?
             .map_err(|e| CercisError::internal(format!("read WASI response stream: {e:?}")))?;
         let body = collected.to_bytes();
         if body.len() > MAX_RESPONSE_BODY_BYTES {
