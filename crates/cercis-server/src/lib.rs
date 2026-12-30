@@ -837,7 +837,7 @@ fn serialize_app_view(state: &ServerState, app: &AppRecord) -> serde_json::Value
 }
 
 fn serialize_revision_view(state: &ServerState, rev: &RevisionRecord) -> serde_json::Value {
-    let preview_prefix = format!("r{}--{}", rev.seq, rev.app_slug);
+    let preview_prefix = format!("rev{}--{}", rev.seq, rev.app_slug);
     serde_json::json!({
         "id": rev.id,
         "app_id": rev.app_id,

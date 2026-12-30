@@ -1338,7 +1338,7 @@ allowed_egress_origins = []
                 .await?;
             let base_domain = health["base_domain"].as_str().unwrap_or("apps.localhost");
             let virtual_host = match revision {
-                Some(seq) => format!("r{seq}--{slug}.{base_domain}"),
+                Some(seq) => format!("rev{seq}--{slug}.{base_domain}"),
                 None => format!("{slug}.{base_domain}"),
             };
 

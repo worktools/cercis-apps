@@ -208,11 +208,16 @@ pub fn classify_host_with_consoles(
     }
 
     if let Some((rev_part, slug_part)) = label.split_once("--") {
-        let seq_str = rev_part.strip_prefix('r').ok_or_else(|| {
-            CercisError::bad_request(format!(
-                "invalid preview revision prefix '{rev_part}': expected 'r<number>--<slug>'"
-            ))
-        })?;
+        // Canonical format is `rev<number>--<slug>` so `--` never lands at label positions 3-4
+        // (RFC 5891 IDNA2008 R-LDH reserves `??--*` for Punycode such as `xn--`).
+        let seq_str = rev_part
+            .strip_prefix("rev")
+            .or_else(|| rev_part.strip_prefix('r'))
+            .ok_or_else(|| {
+                CercisError::bad_request(format!(
+                    "invalid preview revision prefix '{rev_part}': expected 'rev<number>--<slug>'"
+                ))
+            })?;
         let seq: u64 = seq_str.parse().map_err(|_| {
             CercisError::bad_request(format!("invalid preview revision number '{rev_part}'"))
         })?;
@@ -904,6 +909,13 @@ mod tests {
             classify_host("notes.apps.topix.im", "apps.topix.im").unwrap(),
             HostRoute::ActiveApp {
                 slug: "notes".into()
+            }
+        );
+        assert_eq!(
+            classify_host("rev1--my-todo.apps.topix.im:8443", "apps.topix.im").unwrap(),
+            HostRoute::RevisionPreview {
+                slug: "my-todo".into(),
+                revision_seq: 1,
             }
         );
         assert_eq!(
