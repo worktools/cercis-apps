@@ -1,0 +1,8 @@
+type NoteDetail =
+  id int
+  body text
+  done bool
+  owner text
+
+table note_details NoteDetail
+  key id

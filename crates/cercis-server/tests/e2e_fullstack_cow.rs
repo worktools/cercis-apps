@@ -830,8 +830,13 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         r2_migs_dir.join("001_init.unid"),
     )
     .unwrap();
+    std::fs::copy(
+        example_dir.join("migrations/002_note_details.unid"),
+        r2_migs_dir.join("002_note_details.unid"),
+    )
+    .unwrap();
     std::fs::write(
-        r2_migs_dir.join("002_add_archive.unid"),
+        r2_migs_dir.join("003_add_archive.unid"),
         "type ArchiveNote =\n  id int\n  title text\n\ntable archive_notes ArchiveNote\n  key id\n",
     )
     .unwrap();
@@ -867,11 +872,11 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let dep2_json: serde_json::Value = serde_json::from_slice(&deploy_r2.stdout).unwrap();
     assert_eq!(
         dep2_json["migrations_skipped"],
-        serde_json::json!(["001_init.unid"])
+        serde_json::json!(["001_init.unid", "002_note_details.unid"])
     );
     assert_eq!(
         dep2_json["migrations_applied"],
-        serde_json::json!(["002_add_archive.unid"])
+        serde_json::json!(["003_add_archive.unid"])
     );
     assert_eq!(
         dep2_json["migration_diff"]["tables_added"],
@@ -955,8 +960,8 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         .unwrap();
     assert_eq!(preview_list["env"], "preview");
     assert_eq!(preview_list["revision"], "r2");
-    // CoW preview r2 has: 1 inherited Prod Note + 1 regression-probe from 01-notes-crud.cirru + 1 Preview Dirty Note = 3!
-    assert_eq!(preview_list["notes"].as_array().unwrap().len(), 3);
+    // CoW preview r2 has: 1 inherited Prod Note + 1 Preview Dirty Note = 2 (01-notes-crud.cirru cleans up its own probe via DELETE)!
+    assert_eq!(preview_list["notes"].as_array().unwrap().len(), 2);
 
     let prod_list_before_promote: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))
@@ -998,11 +1003,11 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     let prom2_json: serde_json::Value = serde_json::from_slice(&prom_r2.stdout).unwrap();
     assert_eq!(
         prom2_json["migrations_skipped"],
-        serde_json::json!(["001_init.unid"])
+        serde_json::json!(["001_init.unid", "002_note_details.unid"])
     );
     assert_eq!(
         prom2_json["migrations_applied"],
-        serde_json::json!(["002_add_archive.unid"])
+        serde_json::json!(["003_add_archive.unid"])
     );
 
     let prod_list_after_promote: serde_json::Value = http

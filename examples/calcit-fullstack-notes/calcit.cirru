@@ -27,13 +27,20 @@
     'app.schema $ %{} 'FileEntry
       :defs $ {}
         'NoteItem $ %{} 'CodeEntry
-          :code $ quote $ defstruct NoteItem (:id Number) (:title String) (:tag String)
+          :code $ quote $ defstruct NoteItem (:id Number) (:title String) (:body String) (:tag String) (:done Bool) (:owner String)
           :schema $ quote StructDef
         'NoteStore $ %{} 'CodeEntry
           :code $ quote $ defstruct NoteStore
             :notes $ List NoteItem
             :draft-title String
+            :draft-body String
             :draft-tag String
+            :filter-query String
+            :filter-tab String
+            :editing-id Number
+            :edit-title String
+            :edit-body String
+            :edit-tag String
             :status String
             :auth-token String
             :auth-user String
@@ -46,10 +53,18 @@
             :auth-checking Bool
           :schema $ quote StructDef
         'UiOp $ %{} 'CodeEntry
-          :code $ quote $ defenum UiOp (:set-title String) (:set-tag String)
+          :code $ quote $ defenum UiOp (:set-title String) (:set-body String) (:set-tag String) (:set-filter-query String) (:set-filter-tab String)
             :set-notes $ List NoteItem
             :set-status String
             :create-note
+            :start-edit NoteItem
+            :cancel-edit
+            :set-edit-title String
+            :set-edit-body String
+            :set-edit-tag String
+            :save-edit
+            :toggle-done NoteItem
+            :delete-note Number
             :set-auth-username String
             :set-auth-email String
             :set-auth-password String
@@ -61,7 +76,7 @@
         'initial-store $ %{} 'CodeEntry $ :code
           quote $ defn initial-store ()
             fn-type $ Fn $ -> NoteStore
-            NoteStore :notes ([]) :draft-title | :draft-tag |general :status "|Loading notes..." :auth-token | :auth-user | :auth-role | :auth-mode |login :auth-username | :auth-email | :auth-password | :auth-error | :auth-checking true
+            NoteStore :notes ([]) :draft-title | :draft-body | :draft-tag |general :filter-query | :filter-tab |all :editing-id 0 :edit-title | :edit-body | :edit-tag | :status "|Loading notes..." :auth-token | :auth-user | :auth-role | :auth-mode |login :auth-username | :auth-email | :auth-password | :auth-error | :auth-checking true
         'json->note $ %{} 'CodeEntry $ :code
           quote $ defn json->note (doc)
             fn-type $ Fn JsonValue $ -> (Option NoteItem)
@@ -78,13 +93,31 @@
                                   (:string s) s
                                   _ |
                               (:none) |
+                            body $ match (.get m |body)
+                              (:some bv)
+                                match bv
+                                  (:string s) s
+                                  _ |
+                              (:none) |
                             tag $ match (.get m |tag)
                               (:some gv)
                                 match gv
                                   (:string s) s
                                   _ |general
                               (:none) |general
-                          Some $ NoteItem :id id-num :title title :tag tag
+                            done $ match (.get m |done)
+                              (:some dv)
+                                match dv
+                                  (:bool b) b
+                                  _ false
+                              (:none) false
+                            owner $ match (.get m |owner)
+                              (:some ov)
+                                match ov
+                                  (:string s) s
+                                  _ |
+                              (:none) |
+                          Some $ NoteItem :id id-num :title title :body body :tag tag :done done :owner owner
                       _ None
                   (:none) None
               _ None
@@ -94,14 +127,45 @@
             JsonValue :object $ {}
               |id $ JsonValue :number $ :id item
               |title $ JsonValue :string $ :title item
+              |body $ JsonValue :string $ :body item
               |tag $ JsonValue :string $ :tag item
+              |done $ JsonValue :bool $ :done item
+              |owner $ JsonValue :string $ :owner item
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.schema
     'app.wasi $ %{} 'FileEntry
       :defs $ {}
+        'NoteDetailRow $ %{} 'CodeEntry
+          :code $ quote $ defstruct NoteDetailRow (:id Number) (:body String) (:done Bool) (:owner String)
+          :schema $ quote StructDef
+        'decode-details-loop $ %{} 'CodeEntry $ :code
+          quote $ defn decode-details-loop (rows idx total acc)
+            fn-type $ Fn
+              List $ Map String UnidValue
+              , Number Number (Map Number NoteDetailRow)
+                -> $ Map Number NoteDetailRow
+            if (>= idx total) acc $ match (.get rows idx)
+              (:none) acc
+              (:some row)
+                let
+                    next $ match (row-safe-int row |id)
+                      (:err _e) acc
+                      (:ok id-num)
+                        let
+                            body $ match (row-text row |body)
+                              (:ok s) s
+                              (:err _e) |
+                            done $ match (row-bool row |done)
+                              (:ok b) b
+                              (:err _e) false
+                            owner $ match (row-text row |owner)
+                              (:ok s) s
+                              (:err _e) |
+                          assoc acc id-num $ NoteDetailRow :id id-num :body body :done done :owner owner
+                  recur rows (+ idx 1) total next
         'decode-row $ %{} 'CodeEntry $ :code
-          quote $ defn decode-row (row)
-            fn-type $ Fn (Map String UnidValue)
+          quote $ defn decode-row (row details)
+            fn-type $ Fn (Map String UnidValue) (Map Number NoteDetailRow)
               -> $ Result NoteItem String
             match (row-safe-int row |id)
               (:err msg) (Result :err msg)
@@ -112,25 +176,45 @@
                     match (row-text row |tag)
                       (:err msg) (Result :err msg)
                       (:ok tag)
-                        Result :ok $ NoteItem :id id-num :title title :tag tag
+                        match (.get details id-num)
+                          (:some d)
+                            Result :ok $ NoteItem :id id-num :title title :body (:body d) :tag tag :done (:done d) :owner $ :owner d
+                          (:none)
+                            Result :ok $ NoteItem :id id-num :title title :body | :tag tag :done false :owner |
         'decode-rows-loop $ %{} 'CodeEntry $ :code
-          quote $ defn decode-rows-loop (rows idx total acc)
+          quote $ defn decode-rows-loop (rows idx total details acc)
             fn-type $ Fn
               List $ Map String UnidValue
-              , Number Number (List NoteItem)
+              , Number Number (Map Number NoteDetailRow) (List NoteItem)
                 -> $ Result (List NoteItem) String
             if (>= idx total) (Result :ok acc)
               match (.get rows idx)
                 (:none) (Result :ok acc)
                 (:some row)
-                  match (decode-row row)
+                  match (decode-row row details)
                     (:err msg) (Result :err msg)
                     (:ok item)
-                      recur rows (+ idx 1) total $ .append acc item
-        'handle-post-note $ %{} 'CodeEntry $ :code
-          quote $ defn handle-post-note (backend req)
-            fn-type $ Fn UnidBackend HttpRequest (-> HttpResponse) (:features :io)
+                      recur rows (+ idx 1) total details $ .append acc item
+        'delete-note $ %{} 'CodeEntry $ :code
+          quote $ defn delete-note (backend nid)
+            fn-type $ Fn UnidBackend Number
+              -> $ Result Unit String
+              :features :io
             let
+                q1 $ with-param (query-request |notes-delete "|delete notes | filter id == $id") |id $ unid-int nid
+                q2 $ with-param (query-request |note-details-delete "|delete note_details | filter id == $id") |id $ unid-int nid
+              match (execute-backend backend q1)
+                (:err err)
+                  Result :err $ :message err
+                (:ok _r1)
+                  do (execute-backend backend q2) (Result :ok &unit)
+        'handle-patch-note $ %{} 'CodeEntry $ :code
+          quote $ defn handle-patch-note (backend req nid)
+            fn-type $ Fn UnidBackend HttpRequest Number (-> HttpResponse) (:features :io)
+            let
+                owner $ read-req-header (:headers req) 0
+                  .len $ :headers req
+                  , |x-cercis-user-name
                 raw-body $ match (:body req)
                   (:text s) s
                   _ |{}
@@ -149,6 +233,75 @@
                                 (:string s) (.trim s)
                                 _ |
                             (:none) |
+                          body $ match (.get m |body)
+                            (:some bv)
+                              match bv
+                                (:string s) (.trim s)
+                                _ |
+                            (:none) |
+                          tag $ match (.get m |tag)
+                            (:some gv)
+                              match gv
+                                (:string s) (.trim s)
+                                _ |general
+                            (:none) |general
+                          done $ match (.get m |done)
+                            (:some dv)
+                              match dv
+                                (:bool b) b
+                                _ false
+                            (:none) false
+                        if (.empty? title)
+                          json-response 400 $ JsonValue :object $ {}
+                            |ok $ JsonValue :bool false
+                            |error $ JsonValue :string "|title must not be empty"
+                          match
+                            update-note backend nid title body
+                              if (.empty? tag) |general tag
+                              , done owner
+                            (:err msg)
+                              json-response 500 $ JsonValue :object $ {}
+                                |ok $ JsonValue :bool false
+                                |error $ JsonValue :string msg
+                            (:ok item)
+                              json-response 200 $ JsonValue :object $ {}
+                                |ok $ JsonValue :bool true
+                                |note $ note->json item
+                    _ $ json-response 400 $ JsonValue :object
+                      {}
+                        |ok $ JsonValue :bool false
+                        |error $ JsonValue :string "|expected JSON object"
+        'handle-post-note $ %{} 'CodeEntry $ :code
+          quote $ defn handle-post-note (backend req)
+            fn-type $ Fn UnidBackend HttpRequest (-> HttpResponse) (:features :io)
+            let
+                owner $ read-req-header (:headers req) 0
+                  .len $ :headers req
+                  , |x-cercis-user-name
+                raw-body $ match (:body req)
+                  (:text s) s
+                  _ |{}
+              match (json:parse raw-body)
+                (:err msg)
+                  json-response 400 $ JsonValue :object $ {}
+                    |ok $ JsonValue :bool false
+                    |error $ JsonValue :string msg
+                (:ok doc)
+                  match doc
+                    (:object m)
+                      let
+                          title $ match (.get m |title)
+                            (:some tv)
+                              match tv
+                                (:string s) (.trim s)
+                                _ |
+                            (:none) |
+                          body $ match (.get m |body)
+                            (:some bv)
+                              match bv
+                                (:string s) (.trim s)
+                                _ |
+                            (:none) |
                           tag $ match (.get m |tag)
                             (:some gv)
                               match gv
@@ -160,7 +313,9 @@
                             |ok $ JsonValue :bool false
                             |error $ JsonValue :string "|title must not be empty"
                           match
-                            insert-note backend title $ if (.empty? tag) |general tag
+                            insert-note backend title body
+                              if (.empty? tag) |general tag
+                              , owner
                             (:err msg)
                               json-response 500 $ JsonValue :object $ {}
                                 |ok $ JsonValue :bool false
@@ -210,13 +365,32 @@
                       {}
                         |ok $ JsonValue :bool false
                         |error $ JsonValue :string "|method not allowed"
-                true $ json-response 404 $ JsonValue :object
-                  {}
-                    |ok $ JsonValue :bool false
-                    |error $ JsonValue :string $ str "|unknown route: " path
+                true $ match (parse-note-id-path path)
+                  (:some nid)
+                    match (:method req)
+                      (:patch) (handle-patch-note backend req nid)
+                      (:put) (handle-patch-note backend req nid)
+                      (:delete)
+                        match (delete-note backend nid)
+                          (:err msg)
+                            json-response 500 $ JsonValue :object $ {}
+                              |ok $ JsonValue :bool false
+                              |error $ JsonValue :string msg
+                          (:ok _u)
+                            json-response 200 $ JsonValue :object $ {}
+                              |ok $ JsonValue :bool true
+                              |deleted_id $ JsonValue :number nid
+                      _ $ json-response 405 $ JsonValue :object
+                        {}
+                          |ok $ JsonValue :bool false
+                          |error $ JsonValue :string "|method not allowed"
+                  (:none)
+                    json-response 404 $ JsonValue :object $ {}
+                      |ok $ JsonValue :bool false
+                      |error $ JsonValue :string $ str "|unknown route: " path
         'insert-note $ %{} 'CodeEntry $ :code
-          quote $ defn insert-note (backend title tag)
-            fn-type $ Fn UnidBackend String String
+          quote $ defn insert-note (backend title body tag owner)
+            fn-type $ Fn UnidBackend String String String String
               -> $ Result NoteItem String
               :features :io
             match (next-id-from-table backend |notes-next-id |notes)
@@ -232,8 +406,10 @@
                   match (execute-backend backend q)
                     (:err err)
                       Result :err $ :message err
-                    (:ok resp)
-                      Result :ok $ NoteItem :id nid :title title :tag tag
+                    (:ok _resp)
+                      let
+                          _ $ upsert-note-detail backend nid body false owner
+                        Result :ok $ NoteItem :id nid :title title :body body :tag tag :done false :owner owner
         'json-response $ %{} 'CodeEntry $ :code
           quote $ defn json-response (status doc)
             fn-type $ Fn Number JsonValue $ -> HttpResponse
@@ -246,6 +422,7 @@
               -> $ Result (List NoteItem) String
               :features :io
             let
+                details $ load-details-map backend
                 q $ query-request |notes-list "|from notes\nsort -id"
               match (execute-backend backend q)
                 (:err err)
@@ -253,18 +430,90 @@
                 (:ok resp)
                   decode-rows-loop (:rows resp) 0
                     .len $ :rows resp
-                    []
+                    , details $ []
+        'load-details-map $ %{} 'CodeEntry $ :code
+          quote $ defn load-details-map (backend)
+            fn-type $ Fn UnidBackend
+              -> $ Map Number NoteDetailRow
+              :features :io
+            let
+                q $ query-request |note-details-list "|from note_details"
+              match (execute-backend backend q)
+                (:err _err) ({})
+                (:ok resp)
+                  decode-details-loop (:rows resp) 0
+                    .len $ :rows resp
+                    {}
+        'parse-note-id-path $ %{} 'CodeEntry $ :code
+          quote $ defn parse-note-id-path (path)
+            fn-type $ Fn String $ -> (Option Number)
+            if (.starts-with? path |/api/notes/)
+              let
+                  raw $ .strip-prefix path |/api/notes/
+                if
+                  or (.empty? raw) (.includes? raw |/)
+                  , None $ match (parse-safe-int raw)
+                    (:ok n) (Some n)
+                    (:err _msg) None
+              , None
+        'read-req-header $ %{} 'CodeEntry $ :code
+          quote $ defn read-req-header (headers idx total target)
+            fn-type $ Fn (List HttpHeader) Number Number String $ -> String
+            if (>= idx total) | $ match (.get headers idx)
+              (:none) |
+              (:some h)
+                if
+                  = (:name h) target
+                  :value h
+                  recur headers (+ idx 1) total target
         'reload! $ %{} 'CodeEntry $ :code
           quote $ defn reload! ()
             fn-type $ Fn $ -> Unit
             , &unit
+        'update-note $ %{} 'CodeEntry $ :code
+          quote $ defn update-note (backend nid title body tag done owner)
+            fn-type $ Fn UnidBackend Number String String String Bool String
+              -> $ Result NoteItem String
+              :features :io
+            let
+                q $ ->
+                  query-request |notes-update "|update notes | filter id == $id | set {title = $title, tag = $tag}\nreturning"
+                  with-param |id $ unid-int nid
+                  with-param |title $ unid-text title
+                  with-param |tag $ unid-text tag
+              match (execute-backend backend q)
+                (:err err)
+                  Result :err $ :message err
+                (:ok _resp)
+                  match (upsert-note-detail backend nid body done owner)
+                    (:err msg) (Result :err msg)
+                    (:ok _u)
+                      Result :ok $ NoteItem :id nid :title title :body body :tag tag :done done :owner owner
+        'upsert-note-detail $ %{} 'CodeEntry $ :code
+          quote $ defn upsert-note-detail (backend nid body done owner)
+            fn-type $ Fn UnidBackend Number String Bool String
+              -> $ Result Unit String
+              :features :io
+            let
+                del-q $ with-param (query-request |note-detail-del "|delete note_details | filter id == $id") |id $ unid-int nid
+                _ $ execute-backend backend del-q
+                rec $ unid-record $ {}
+                  |id $ unid-int nid
+                  |body $ unid-text body
+                  |done $ unid-bool done
+                  |owner $ unid-text owner
+                ins-q $ with-param (query-request |note-detail-ins "|insert note_details $row\nreturning") |row rec
+              match (execute-backend backend ins-q)
+                (:err err)
+                  Result :err $ :message err
+                (:ok _r) (Result :ok &unit)
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.wasi $ :require
           app.schema :refer $ NoteItem note->json
           unionid.client :refer $ UnidBackend execute-backend next-id-from-table wasi-backend
           unionid.protocol :refer $ UnidError query-request with-param
           unionid.wasi :refer $ default-client-config with-bearer-token
-          unionid.wire :refer $ UnidValue row-safe-int row-text unid-int unid-record unid-text
+          unionid.wire :refer $ UnidValue parse-safe-int row-bool row-safe-int row-text unid-bool unid-int unid-record unid-text
     'app.web $ %{} 'FileEntry
       :defs $ {}
         '*store $ %{} 'CodeEntry
@@ -374,16 +623,95 @@
                         <> $ if is-reg "|返回登录" "|切换到注册"
           :schema $ quote $ Fn NoteStore (-> Element) (:features :io :js-ffi :state)
         'comp-note-row $ %{} 'CodeEntry $ :code
-          quote $ defn comp-note-row (item)
-            fn-type $ Fn NoteItem $ -> Element
-            div
-              {} $ :class-name |card
-              div ({})
-                span ({})
-                  <> $ :title item
-                span
-                  {} $ :style $ {} (:margin-left |8px) (:font-size |12px) (:color |#2563eb)
-                  <> $ str |# $ :tag item
+          quote $ defn comp-note-row (item store)
+            fn-type $ Fn NoteItem NoteStore (-> Element) (:features :io :js-ffi :state)
+            let
+                is-editing $ = (:editing-id store) (:id item)
+                is-done $ :done item
+                bg $ if is-done |#f8fafc |#ffffff
+              if is-editing
+                div
+                  {} (:class-name |card)
+                    :style $ {} (:background |#eff6ff) (:display |flex) (:flex-direction |column) (:gap |8px)
+                  input $ {} (:placeholder "|标题")
+                    :value $ :edit-title store
+                    :on-input $ fn (e d!)
+                      fn-type $ Fn RespoEvent
+                        Fn UiOp (-> Unit) (:features :io :state)
+                        -> Unit
+                        :features :io :js-ffi :state
+                      d! $ UiOp :set-edit-title $ read-event-value e
+                  input $ {} (:placeholder "|正文内容（可选）")
+                    :value $ :edit-body store
+                    :on-input $ fn (e d!)
+                      fn-type $ Fn RespoEvent
+                        Fn UiOp (-> Unit) (:features :io :state)
+                        -> Unit
+                        :features :io :js-ffi :state
+                      d! $ UiOp :set-edit-body $ read-event-value e
+                  div
+                    {} $ :class-name |row
+                    input $ {} (:placeholder "|标签")
+                      :value $ :edit-tag store
+                      :style $ {} $ :max-width |140px
+                      :on-input $ fn (e d!)
+                        fn-type $ Fn RespoEvent
+                          Fn UiOp (-> Unit) (:features :io :state)
+                          -> Unit
+                          :features :io :js-ffi :state
+                        d! $ UiOp :set-edit-tag $ read-event-value e
+                    button
+                      {} $ :on-click $ on-op (UiOp :save-edit)
+                      <> "|保存"
+                    button
+                      {}
+                        :style $ {} (:background |#e2e8f0) (:color |#0f172a)
+                        :on-click $ on-op $ UiOp :cancel-edit
+                      <> "|取消"
+                div
+                  {} (:class-name |card)
+                    :style $ {} (:background bg) (:display |flex) (:flex-direction |column) (:gap |6px)
+                  div
+                    {} $ :style $ {} (:display |flex) (:justify-content |space-between) (:align-items |center) (:gap |8px)
+                    div
+                      {} $ :style $ {} (:font-weight |600)
+                        :text-decoration $ if is-done |line-through |none
+                        :color $ if is-done |#94a3b8 |#0f172a
+                      <> $ :title item
+                    div
+                      {} $ :style $ {} (:display |flex) (:gap |6px) (:align-items |center)
+                      span
+                        {} $ :class-name |tag
+                        <> $ :tag item
+                      if
+                        .empty? $ :owner item
+                        span $ {}
+                        span
+                          {} $ :style $ {} (:font-size |11px) (:color |#64748b)
+                          <> $ str |@ $ :owner item
+                  if
+                    .empty? $ :body item
+                    div $ {}
+                    div
+                      {} $ :style $ {} (:font-size |13px) (:color |#475569) (:white-space |pre-wrap)
+                      <> $ :body item
+                  div
+                    {} $ :style $ {} (:display |flex) (:gap |6px) (:margin-top |4px)
+                    button
+                      {}
+                        :style $ {} (:padding "|4px 10px") (:font-size |12px) (:background |#f1f5f9) (:color |#0f172a)
+                        :on-click $ on-op $ UiOp :toggle-done item
+                      <> $ if is-done "|恢复" "|完成"
+                    button
+                      {}
+                        :style $ {} (:padding "|4px 10px") (:font-size |12px) (:background |#f1f5f9) (:color |#0f172a)
+                        :on-click $ on-op $ UiOp :start-edit item
+                      <> "|编辑"
+                    button
+                      {}
+                        :style $ {} (:padding "|4px 10px") (:font-size |12px) (:background |#fee2e2) (:color |#b91c1c)
+                        :on-click $ on-op $ UiOp :delete-note (:id item)
+                      <> "|删除"
         'comp-root $ %{} 'CodeEntry
           :code $ quote $ defcomp comp-root (store)
             if (:auth-checking store)
@@ -395,54 +723,103 @@
               if
                 .empty? $ :auth-user store
                 comp-auth-gate store
-                div
-                  {} $ :class-name |wrap
-                  div
-                    {} $ :class-name |card
-                    div
-                      {} $ :style $ {} (:display |flex) (:justify-content |space-between) (:align-items |center) (:gap |8px)
-                      div ({})
-                        <> "|Calcit Full-Stack Notes · Respo + WASI 0.2 + UnionID CoW"
-                      div
-                        {} $ :style $ {} (:display |flex) (:align-items |center) (:gap |8px) (:font-size |12px) (:color |#475569)
-                        span ({})
-                          <> $ str (:auth-user store) "| (" (:auth-role store) "|)"
-                        button
-                          {}
-                            :style $ {} (:padding "|4px 10px") (:background |#f1f5f9) (:color |#0f172a)
-                            :on-click $ on-op $ UiOp :logout
-                          <> "|退出"
-                    div
-                      {} $ :style $ {} (:font-size |12px) (:color |#64748b) (:margin-top |4px)
-                      <> $ :status store
-                  div
-                    {} $ :class-name |row
-                    input $ {} (:placeholder "|输入一条快照笔记...")
-                      :value $ :draft-title store
-                      :on-input $ fn (e d!)
-                        fn-type $ Fn RespoEvent
-                          Fn UiOp (-> Unit) (:features :io :state)
-                          -> Unit
-                          :features :io :js-ffi :state
-                        d! $ UiOp :set-title $ read-event-value e
-                    input $ {} (:placeholder "|标签")
-                      :value $ :draft-tag store
-                      :style $ {} $ :max-width |120px
-                      :on-input $ fn (e d!)
-                        fn-type $ Fn RespoEvent
-                          Fn UiOp (-> Unit) (:features :io :state)
-                          -> Unit
-                          :features :io :js-ffi :state
-                        d! $ UiOp :set-tag $ read-event-value e
-                    button
-                      {} $ :on-click $ on-op (UiOp :create-note)
-                      <> "|新增"
-                  keyed-> ({})
-                    .map (:notes store)
+                let
+                    visible-notes $ .filter (:notes store)
                       fn (item)
+                        matches-filter? item (:filter-query store) (:filter-tab store)
+                    cur-tab $ :filter-tab store
+                  div
+                    {} $ :class-name |wrap
+                    div
+                      {} $ :class-name |card
+                      div
+                        {} $ :style $ {} (:display |flex) (:justify-content |space-between) (:align-items |center) (:gap |8px)
+                        div
+                          {} $ :style $ {} (:font-weight |600)
+                          <> "|Calcit Full-Stack Notes"
+                        div
+                          {} $ :style $ {} (:display |flex) (:align-items |center) (:gap |8px) (:font-size |12px) (:color |#475569)
+                          span ({})
+                            <> $ str (:auth-user store) "| (" (:auth-role store) "|)"
+                          button
+                            {}
+                              :style $ {} (:padding "|4px 10px") (:background |#f1f5f9) (:color |#0f172a)
+                              :on-click $ on-op $ UiOp :logout
+                            <> "|退出"
+                      div
+                        {} $ :style $ {} (:font-size |12px) (:color |#64748b) (:margin-top |4px)
+                        <> $ :status store
+                    div
+                      {} (:class-name |card)
+                        :style $ {} (:display |flex) (:flex-direction |column) (:gap |8px)
+                      div
+                        {} $ :class-name |row
+                        input $ {} (:placeholder "|标题（必填）...")
+                          :value $ :draft-title store
+                          :on-input $ fn (e d!)
+                            fn-type $ Fn RespoEvent
+                              Fn UiOp (-> Unit) (:features :io :state)
+                              -> Unit
+                              :features :io :js-ffi :state
+                            d! $ UiOp :set-title $ read-event-value e
+                        input $ {} (:placeholder "|标签")
+                          :value $ :draft-tag store
+                          :style $ {} $ :max-width |120px
+                          :on-input $ fn (e d!)
+                            fn-type $ Fn RespoEvent
+                              Fn UiOp (-> Unit) (:features :io :state)
+                              -> Unit
+                              :features :io :js-ffi :state
+                            d! $ UiOp :set-tag $ read-event-value e
+                      div
+                        {} $ :class-name |row
+                        input $ {} (:placeholder "|补充正文内容（可选）...")
+                          :value $ :draft-body store
+                          :on-input $ fn (e d!)
+                            fn-type $ Fn RespoEvent
+                              Fn UiOp (-> Unit) (:features :io :state)
+                              -> Unit
+                              :features :io :js-ffi :state
+                            d! $ UiOp :set-body $ read-event-value e
+                        button
+                          {} $ :on-click $ on-op (UiOp :create-note)
+                          <> "|新增"
+                    div
+                      {} $ :class-name |row
+                      input $ {} (:placeholder "|搜索标题、正文或标签...")
+                        :value $ :filter-query store
+                        :on-input $ fn (e d!)
+                          fn-type $ Fn RespoEvent
+                            Fn UiOp (-> Unit) (:features :io :state)
+                            -> Unit
+                            :features :io :js-ffi :state
+                          d! $ UiOp :set-filter-query $ read-event-value e
+                      button
+                        {}
+                          :style $ {}
+                            :background $ if (= cur-tab |all) |#2563eb |#f1f5f9
+                            :color $ if (= cur-tab |all) |#ffffff |#0f172a
+                          :on-click $ on-op $ UiOp :set-filter-tab |all
+                        <> "|全部"
+                      button
+                        {}
+                          :style $ {}
+                            :background $ if (= cur-tab |active) |#2563eb |#f1f5f9
+                            :color $ if (= cur-tab |active) |#ffffff |#0f172a
+                          :on-click $ on-op $ UiOp :set-filter-tab |active
+                        <> "|进行中"
+                      button
+                        {}
+                          :style $ {}
+                            :background $ if (= cur-tab |done) |#2563eb |#f1f5f9
+                            :color $ if (= cur-tab |done) |#ffffff |#0f172a
+                          :on-click $ on-op $ UiOp :set-filter-tab |done
+                        <> "|已完成"
+                    keyed-> ({})
+                      .map visible-notes $ fn (item)
                         keyed-element
                           str $ :id item
-                          comp-note-row item
+                          comp-note-row item store
           :schema $ quote $ Fn NoteStore (-> Component) (:features :io :js-ffi :state)
         'fetch-notes! $ %{} 'CodeEntry $ :code
           quote $ defn fetch-notes! (on-done!)
@@ -497,6 +874,22 @@
             fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
             render-app!
             check-session! render-app!
+        'matches-filter? $ %{} 'CodeEntry $ :code
+          quote $ defn matches-filter? (item query tab)
+            fn-type $ Fn NoteItem String String $ -> Bool
+            let
+                tab-ok $ cond
+                    = tab |active
+                    not $ :done item
+                  (= tab |done) (:done item)
+                  true true
+                q $ .trim query
+                q-ok $ if (.empty? q) true $ or
+                  .includes? (:title item) q
+                  or
+                    .includes? (:body item) q
+                    .includes? (:tag item) q
+              and tab-ok q-ok
         'mount-target $ %{} 'CodeEntry $ :code
           quote $ defn mount-target ()
             fn-type $ Fn (-> DomElement) (:features :js-ffi)
@@ -571,15 +964,31 @@
                 fn-type $ Fn UiOp (-> Unit) (:features :io :js-ffi :state)
                 match op
                   (:create-note) (submit-create-note! render-app!)
+                  (:save-edit) (submit-save-edit! render-app!)
+                  (:toggle-done item) (submit-toggle-done! item render-app!)
+                  (:delete-note nid) (submit-delete-note! nid render-app!)
                   (:submit-auth) (submit-auth! render-app!)
                   (:logout) (submit-logout! render-app!)
                   _ $ let
                       cur @*store
                       next $ match op
                         (:set-title s) (assoc cur :draft-title s)
+                        (:set-body s) (assoc cur :draft-body s)
                         (:set-tag g) (assoc cur :draft-tag g)
+                        (:set-filter-query q) (assoc cur :filter-query q)
+                        (:set-filter-tab t) (assoc cur :filter-tab t)
                         (:set-notes xs) (assoc cur :notes xs)
                         (:set-status st) (assoc cur :status st)
+                        (:start-edit item)
+                          -> cur
+                            assoc :editing-id $ :id item
+                            assoc :edit-title $ :title item
+                            assoc :edit-body $ :body item
+                            assoc :edit-tag $ :tag item
+                        (:cancel-edit) (assoc cur :editing-id 0)
+                        (:set-edit-title s) (assoc cur :edit-title s)
+                        (:set-edit-body s) (assoc cur :edit-body s)
+                        (:set-edit-tag s) (assoc cur :edit-tag s)
                         (:set-auth-username s) (assoc cur :auth-username s)
                         (:set-auth-email s) (assoc cur :auth-email s)
                         (:set-auth-password s) (assoc cur :auth-password s)
@@ -590,6 +999,9 @@
                               , |register |login
                             assoc :auth-error |
                         (:create-note) cur
+                        (:save-edit) cur
+                        (:toggle-done _item) cur
+                        (:delete-note _nid) cur
                         (:submit-auth) cur
                         (:logout) cur
                         (:noop) cur
@@ -658,10 +1070,12 @@
                 st @*store
                 tok $ :auth-token st
                 title $ .trim $ :draft-title st
+                body $ .trim $ :draft-body st
                 tag $ .trim $ :draft-tag st
               if (.empty? title) &unit $ let
                   payload $ JsonValue :object $ {}
                     |title $ JsonValue :string title
+                    |body $ JsonValue :string body
                     |tag $ JsonValue :string $ if (.empty? tag) |general tag
                 ajax/request-json! (shared/HttpMethod :post) |/api/notes (auth-headers tok) (Some payload)
                   fn (res)
@@ -676,8 +1090,27 @@
                             on-refresh!
                       (:ok _doc)
                         do
-                          reset! *store $ assoc @*store :draft-title |
+                          reset! *store $ -> @*store (assoc :draft-title |) (assoc :draft-body |)
                           fetch-notes! on-refresh!
+        'submit-delete-note! $ %{} 'CodeEntry $ :code
+          quote $ defn submit-delete-note! (nid on-refresh!)
+            fn-type $ Fn Number
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            let
+                tok $ :auth-token @*store
+              ajax/request-json! (shared/HttpMethod :delete) (str |/api/notes/ nid) (auth-headers tok) None $ fn (res)
+                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                match res
+                  (:err err)
+                    if
+                      = (:status err) 401
+                      clear-auth! "|登录已过期，请重新登录" on-refresh!
+                      do
+                        reset! *store $ assoc @*store :status $ str "|Delete failed: " (:message err)
+                        on-refresh!
+                  (:ok _doc) (fetch-notes! on-refresh!)
         'submit-logout! $ %{} 'CodeEntry $ :code
           quote $ defn submit-logout! (on-done!)
             fn-type $ Fn
@@ -689,6 +1122,75 @@
               ajax/request-json! (shared/HttpMethod :post) |/_cercis/auth/logout (auth-headers tok) None $ fn (_res)
                 fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                 clear-auth! | on-done!
+        'submit-save-edit! $ %{} 'CodeEntry $ :code
+          quote $ defn submit-save-edit! (on-refresh!)
+            fn-type $ Fn
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            let
+                st @*store
+                nid $ :editing-id st
+                tok $ :auth-token st
+                title $ .trim $ :edit-title st
+                body $ .trim $ :edit-body st
+                tag $ .trim $ :edit-tag st
+              if
+                or (<= nid 0) (.empty? title)
+                , &unit $ let
+                    cur-done $ .foldl (:notes st) false $ fn (acc item)
+                      if
+                        = (:id item) nid
+                        :done item
+                        , acc
+                    payload $ JsonValue :object $ {}
+                      |title $ JsonValue :string title
+                      |body $ JsonValue :string body
+                      |tag $ JsonValue :string $ if (.empty? tag) |general tag
+                      |done $ JsonValue :bool cur-done
+                  ajax/request-json! (shared/HttpMethod :patch) (str |/api/notes/ nid) (auth-headers tok) (Some payload)
+                    fn (res)
+                      fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                      match res
+                        (:err err)
+                          if
+                            = (:status err) 401
+                            clear-auth! "|登录已过期，请重新登录" on-refresh!
+                            do
+                              reset! *store $ assoc @*store :status $ str "|Update failed: " (:message err)
+                              on-refresh!
+                        (:ok _doc)
+                          do
+                            reset! *store $ assoc @*store :editing-id 0
+                            fetch-notes! on-refresh!
+        'submit-toggle-done! $ %{} 'CodeEntry $ :code
+          quote $ defn submit-toggle-done! (item on-refresh!)
+            fn-type $ Fn NoteItem
+              Fn (-> Unit) (:features :io :js-ffi :state)
+              -> Unit
+              :features :io :js-ffi :state
+            let
+                tok $ :auth-token @*store
+                payload $ JsonValue :object $ {}
+                  |title $ JsonValue :string $ :title item
+                  |body $ JsonValue :string $ :body item
+                  |tag $ JsonValue :string $ :tag item
+                  |done $ JsonValue :bool $ not (:done item)
+              ajax/request-json! (shared/HttpMethod :patch)
+                str |/api/notes/ $ :id item
+                auth-headers tok
+                Some payload
+                fn (res)
+                  fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
+                  match res
+                    (:err err)
+                      if
+                        = (:status err) 401
+                        clear-auth! "|登录已过期，请重新登录" on-refresh!
+                        do
+                          reset! *store $ assoc @*store :status $ str "|Toggle failed: " (:message err)
+                          on-refresh!
+                    (:ok _doc) (fetch-notes! on-refresh!)
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.web $ :require
           app.schema :refer $ NoteItem NoteStore UiOp initial-store json->note
