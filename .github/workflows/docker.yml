@@ -38,10 +38,10 @@ jobs:
       - name: Build cercis-server (release)
         run: cargo build --release --locked --bin cercis-server
 
-      - name: Build unionid ${{ env.UNIONID_VERSION }} (release)
+      - name: Build unionid ${{ env.UNIONID_VERSION }} (release, http multi-db)
         run: |
           git clone --depth 1 --branch "${UNIONID_VERSION}" https://github.com/worktools/unionid.git /tmp/unionid
-          cargo build --release --locked --manifest-path /tmp/unionid/Cargo.toml --bin unionid
+          cargo build --release --locked --features http --manifest-path /tmp/unionid/Cargo.toml --bin unionid
 
       - name: Build Respo + Calcit web console (web/dist)
         run: |
