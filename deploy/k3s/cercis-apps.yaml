@@ -25,8 +25,10 @@ spec:
             - -ec
             - |
               mkdir -p /data/cercis/unionid-dbs /data/cercis/platform
-              printf '_empty=%s\n' "${CERCIS_UNIONID_SEED_TOKEN}" > /data/cercis/boot-tokens.txt
-              chmod 600 /data/cercis/boot-tokens.txt
+              /usr/local/bin/cercis-server \
+                --data-dir /data/cercis/platform \
+                --unionid-tokens-file /data/cercis/boot-tokens.txt \
+                --sync-tokens-only
           envFrom:
             - secretRef:
                 name: cercis-secrets
@@ -84,6 +86,8 @@ spec:
             - http://127.0.0.1:7879
             - --unionid-seed-db
             - _empty
+            - --unionid-tokens-file
+            - /data/cercis/boot-tokens.txt
           envFrom:
             - secretRef:
                 name: cercis-secrets

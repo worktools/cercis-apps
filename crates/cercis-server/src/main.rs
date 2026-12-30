@@ -51,6 +51,12 @@ struct Args {
         default_value = "boot_seed_token_replace_me"
     )]
     unionid_seed_token: String,
+    /// Optional path to `unionid`'s `--tokens-file` kept in sync across Pod/process restarts.
+    #[arg(long)]
+    unionid_tokens_file: Option<PathBuf>,
+    /// Sync `unionid_tokens_file` from `platform_meta.redb` and exit immediately (for k3s initContainer).
+    #[arg(long, default_value_t = false)]
+    sync_tokens_only: bool,
     #[arg(long, default_value_t = 300)]
     gc_interval_secs: u64,
 }
@@ -68,6 +74,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?,
     };
 
+    let mut console_hosts = args.console_hosts;
+    if console_hosts.is_empty() {
+        console_hosts.push(args.base_domain.clone());
+    }
+
+    if args.sync_tokens_only {
+        let state = ServerState::new(ServerConfig {
+            base_domain: args.base_domain.clone(),
+            console_hosts,
+            public_scheme: args.public_scheme,
+            public_port: args.public_port,
+            data_dir: args.data_dir,
+            web_dist_dir: args.web_dist,
+            master_secret: args.master_key,
+            allow_open_registration: args.allow_open_registration,
+            unionid_url: args.unionid_url,
+            unionid_admin_token: admin_token,
+            unionid_seed_db: args.unionid_seed_db,
+            unionid_seed_token: args.unionid_seed_token,
+            unionid_tokens_file: args.unionid_tokens_file,
+            gc_interval: Duration::from_secs(args.gc_interval_secs.max(1)),
+        })?;
+        let synced = state.sync_unionid_tokens_file()?;
+        println!("synced {synced} unionid token(s)");
+        return Ok(());
+    }
+
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     let local_addr = listener.local_addr()?;
     let public_port = args.public_port.or_else(|| {
@@ -77,11 +110,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             parse_port_from_listen(&local_addr.to_string())
         }
     });
-
-    let mut console_hosts = args.console_hosts;
-    if console_hosts.is_empty() {
-        console_hosts.push(args.base_domain.clone());
-    }
 
     let state = ServerState::new(ServerConfig {
         base_domain: args.base_domain.clone(),
@@ -96,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         unionid_admin_token: admin_token,
         unionid_seed_db: args.unionid_seed_db,
         unionid_seed_token: args.unionid_seed_token,
+        unionid_tokens_file: args.unionid_tokens_file,
         gc_interval: Duration::from_secs(args.gc_interval_secs.max(1)),
     })?;
 

@@ -220,6 +220,7 @@ async fn e2e_cli_browser_device_login_deploy_verify_promote_rollback_and_gc() {
         unionid_admin_token: admin_tok.into(),
         unionid_seed_db: "_empty".into(),
         unionid_seed_token: seed_tok.into(),
+        unionid_tokens_file: None,
         gc_interval: Duration::from_secs(60),
     })
     .unwrap();
@@ -672,6 +673,7 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         unionid_admin_token: admin_tok.into(),
         unionid_seed_db: "_empty".into(),
         unionid_seed_token: seed_tok.into(),
+        unionid_tokens_file: None,
         gc_interval: Duration::from_secs(60),
     })
     .unwrap();

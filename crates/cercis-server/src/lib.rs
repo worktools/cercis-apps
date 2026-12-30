@@ -51,6 +51,7 @@ pub struct ServerConfig {
     pub unionid_admin_token: String,
     pub unionid_seed_db: String,
     pub unionid_seed_token: String,
+    pub unionid_tokens_file: Option<PathBuf>,
     pub gc_interval: Duration,
 }
 
@@ -85,14 +86,70 @@ impl ServerState {
             &config.unionid_url,
         ))?;
 
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             config,
             sealer,
             meta,
             blobs,
             unionid,
             runtime,
-        }))
+        });
+        let _ = state.sync_unionid_tokens_file();
+        Ok(state)
+    }
+
+    /// Persist `_empty`, all active app `prod_db` tokens, and all non-expired preview DB tokens
+    /// into `unionid_tokens_file` (when configured) so `unionid server --tokens-file` reloads
+    /// every dynamically forked database token cleanly across Pod/process restarts.
+    pub fn sync_unionid_tokens_file(&self) -> Result<usize> {
+        let Some(path) = &self.config.unionid_tokens_file else {
+            return Ok(0);
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CercisError::internal(format!("create tokens dir '{}': {e}", parent.display()))
+            })?;
+        }
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "{}={}",
+            self.config.unionid_seed_db, self.config.unionid_seed_token
+        ));
+        let apps = self.meta.list_all_apps()?;
+        for app in apps {
+            if let Ok(tok) = self.sealer.open(&app.prod_db_token_enc) {
+                lines.push(format!("{}={tok}", app.prod_db_name));
+            }
+            if let Ok(revs) = self.meta.list_revisions(app.id) {
+                for rev in revs {
+                    if rev.db_mode == RevisionDbMode::ForkedPreview
+                        && rev.status != RevisionStatus::Expired
+                        && !rev.db_token_enc.is_empty()
+                        && let Ok(tok) = self.sealer.open(&rev.db_token_enc)
+                    {
+                        lines.push(format!("{}={tok}", rev.db_name));
+                    }
+                }
+            }
+        }
+        let count = lines.len();
+        let body = format!("{}\n", lines.join("\n"));
+        let tmp_path = path.with_extension("tmp");
+        fs::write(&tmp_path, body)
+            .map_err(|e| CercisError::internal(format!("write '{}': {e}", tmp_path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, path).map_err(|e| {
+            CercisError::internal(format!(
+                "rename '{}' -> '{}': {e}",
+                tmp_path.display(),
+                path.display()
+            ))
+        })?;
+        Ok(count)
     }
 
     pub fn format_host_url(&self, subdomain_prefix: Option<&str>) -> String {
@@ -1458,6 +1515,7 @@ async fn api_deploy_revision(
             return error_response(e);
         }
     };
+    let _ = state.sync_unionid_tokens_file();
 
     let _ = state.meta.append_audit_log(
         user.id,

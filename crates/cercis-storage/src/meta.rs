@@ -593,6 +593,18 @@ impl PlatformMetaStore {
         Ok(revs)
     }
 
+    pub fn list_all_apps(&self) -> Result<Vec<AppRecord>> {
+        let txn = self.db.begin_read().map_err(map_txn_err)?;
+        let apps_table = txn.open_table(APPS_TABLE).map_err(map_storage_err)?;
+        let mut out: Vec<AppRecord> = Vec::new();
+        for item in apps_table.iter().map_err(map_storage_err)? {
+            let (_, val) = item.map_err(map_storage_err)?;
+            out.push(decode_json(val.value())?);
+        }
+        out.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(out)
+    }
+
     pub fn list_apps_for_user(&self, user: &UserRecord) -> Result<Vec<AppRecord>> {
         let txn = self.db.begin_read().map_err(map_txn_err)?;
         let apps_table = txn.open_table(APPS_TABLE).map_err(map_storage_err)?;
