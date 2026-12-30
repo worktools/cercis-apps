@@ -1252,6 +1252,8 @@ pub struct DeployRevisionRequest {
     pub inherit_previous: bool,
     #[serde(default)]
     pub promote: bool,
+    #[serde(default)]
+    pub allow_destructive: bool,
     #[serde(default = "default_preview_ttl_hours")]
     pub ttl_hours: u64,
 }
@@ -1344,22 +1346,6 @@ async fn api_deploy_revision(
         ));
     }
 
-    let seq = match state.meta.allocate_revision_seq(app.id) {
-        Ok(s) => s,
-        Err(e) => return error_response(e),
-    };
-
-    // 3. Fork an isolated CoW preview database from `app.prod_db_name` via unionid v0.16.0.
-    let preview_db_name = format!("app_{}_r{seq}", app.slug.replace('-', "_"));
-    let forked = match state
-        .unionid
-        .fork_db(&app.prod_db_name, &preview_db_name, None, false)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => return error_response(e),
-    };
-
     let mut effective_migrations = req.migrations;
     let migration_clean = req
         .migration_source
@@ -1376,6 +1362,36 @@ async fn api_deploy_revision(
             source: legacy_src.clone(),
         });
     }
+
+    if !req.allow_destructive {
+        let findings = cercis_core::detect_destructive_migrations(&effective_migrations);
+        if !findings.is_empty() {
+            let summary: Vec<String> = findings
+                .iter()
+                .map(|f| format!("{}:{} ({})", f.migration_name, f.line, f.reason))
+                .collect();
+            return error_response(CercisError::bad_request(format!(
+                "destructive migration blocked: {}; pass `--allow-destructive` if intentional",
+                summary.join("; ")
+            )));
+        }
+    }
+
+    let seq = match state.meta.allocate_revision_seq(app.id) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+
+    // 3. Fork an isolated CoW preview database from `app.prod_db_name` via unionid v0.16.0.
+    let preview_db_name = format!("app_{}_r{seq}", app.slug.replace('-', "_"));
+    let forked = match state
+        .unionid
+        .fork_db(&app.prod_db_name, &preview_db_name, None, false)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => return error_response(e),
+    };
 
     // 4. Validate ordered incremental migrations safely on the isolated CoW preview branch first!
     let mig_report = match state
@@ -1404,6 +1420,7 @@ async fn api_deploy_revision(
 
     let now = now_ms();
     let expires_at_ms = (req.ttl_hours > 0).then(|| now + (req.ttl_hours as i64) * 3_600_000);
+    let has_migrations = !effective_migrations.is_empty();
     let rev = RevisionRecord {
         id: 0,
         app_id: app.id,
@@ -1428,6 +1445,7 @@ async fn api_deploy_revision(
         verified_at_ms: None,
         verify_summary: None,
         pre_promote_backup_db: None,
+        migration_diff: has_migrations.then(|| mig_report.diff.clone()),
         expires_at_ms,
         created_by: user.id,
         created_at_ms: now,
@@ -1450,7 +1468,18 @@ async fn api_deploy_revision(
     );
 
     if req.promote {
-        match execute_promote(&state, &user, &app, role, seq, "promote on deploy", true).await {
+        match execute_promote(
+            &state,
+            &user,
+            &app,
+            role,
+            seq,
+            "promote on deploy",
+            true,
+            req.allow_destructive,
+        )
+        .await
+        {
             Ok(outcome) => return (StatusCode::CREATED, Json(outcome)).into_response(),
             Err(e) => return error_response(e),
         }
@@ -1463,6 +1492,7 @@ async fn api_deploy_revision(
             "promoted": false,
             "migrations_applied": mig_report.applied,
             "migrations_skipped": mig_report.skipped,
+            "migration_diff": mig_report.diff,
             "revision": serialize_revision_view(&state, &saved_rev),
         })),
     )
@@ -1596,6 +1626,8 @@ struct PromoteReq {
     comment: String,
     #[serde(default)]
     skip_verify: bool,
+    #[serde(default)]
+    allow_destructive: bool,
 }
 
 async fn api_promote_app(
@@ -1623,6 +1655,7 @@ async fn api_promote_app(
         req.revision_seq,
         &req.comment,
         req.skip_verify,
+        req.allow_destructive,
     )
     .await
     {
@@ -1631,6 +1664,7 @@ async fn api_promote_app(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_promote(
     state: &ServerState,
     actor: &UserRecord,
@@ -1639,6 +1673,7 @@ async fn execute_promote(
     target_seq: u64,
     comment: &str,
     skip_verify: bool,
+    allow_destructive: bool,
 ) -> Result<serde_json::Value> {
     let mut target_rev = state
         .meta
@@ -1653,6 +1688,15 @@ async fn execute_promote(
         return Err(CercisError::conflict(format!(
             "revision r{target_seq} has not passed verification; run `cercis verify {} --revision {target_seq}` or pass `--skip-verify`",
             app.slug
+        )));
+    }
+    if !allow_destructive
+        && let Some(diff) = &target_rev.migration_diff
+        && diff.has_destructive_changes()
+    {
+        return Err(CercisError::conflict(format!(
+            "revision r{target_seq} caused destructive data changes on CoW preview ({}); pass `--allow-destructive` to confirm",
+            diff.destructive_warnings.join("; ")
         )));
     }
 

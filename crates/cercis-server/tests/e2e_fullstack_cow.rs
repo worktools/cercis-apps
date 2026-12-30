@@ -767,7 +767,39 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
     assert_eq!(prod_post["ok"], true, "prod_post: {prod_post}");
     assert_eq!(prod_post["note"]["title"], "Prod Note 1");
 
-    // 4. Deploy r2 as a CoW Preview Revision with ordered migrations directory:
+    // 4a. Destructive migration (`drop table notes`) must be blocked by default!
+    let bad_mig_dir = tmp.path().join("bad-migrations");
+    std::fs::create_dir_all(&bad_mig_dir).unwrap();
+    std::fs::write(bad_mig_dir.join("002_drop.unid"), "drop table notes\n").unwrap();
+    let blocked_deploy = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "deploy",
+            "--slug",
+            "notes",
+            "--frontend-dir",
+            example_dir.join("dist").to_str().unwrap(),
+            "--migrations-dir",
+            bad_mig_dir.to_str().unwrap(),
+            "--skip-build",
+            "--skip-test",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_deploy.status.success(),
+        "destructive migration should be blocked without --allow-destructive"
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked_deploy.stdout).contains("destructive migration blocked"),
+        "expected destructive guard message, got: {}",
+        String::from_utf8_lossy(&blocked_deploy.stdout)
+    );
+
+    // 4b. Deploy r2 as a CoW Preview Revision with ordered migrations directory:
     //    `001_init.unid` (already applied on prod_db -> MUST be skipped idempotently!)
     //    + `002_add_archive.unid` (new table -> MUST be applied cleanly on CoW fork and later on Promote!).
     let r2_migs_dir = tmp.path().join("r2-migrations");
@@ -820,6 +852,60 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         dep2_json["migrations_applied"],
         serde_json::json!(["002_add_archive.unid"])
     );
+    assert_eq!(
+        dep2_json["migration_diff"]["tables_added"],
+        serde_json::json!(["archive_notes"])
+    );
+    assert_eq!(
+        dep2_json["migration_diff"]["destructive_warnings"],
+        serde_json::json!([])
+    );
+
+    // 4c. Running mutating `tests/*.cirru` against live production (without `--revision`) MUST be refused!
+    let prod_mut_refused = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "verify",
+            "notes",
+            "--dir",
+            example_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !prod_mut_refused.status.success(),
+        "mutating scenarios must be refused on live production without --allow-prod-mutations"
+    );
+
+    // 4d. Replay `examples/calcit-fullstack-notes/tests/01-notes-crud.cirru` against isolated CoW preview `r2`!
+    let verify_r2_scenarios = Command::new(&cli_bin)
+        .args([
+            "--credentials-file",
+            creds_file.to_str().unwrap(),
+            "--format",
+            "json",
+            "verify",
+            "notes",
+            "--revision",
+            "2",
+            "--dir",
+            example_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_r2_scenarios.status.success(),
+        "verify r2 scenarios failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&verify_r2_scenarios.stdout),
+        String::from_utf8_lossy(&verify_r2_scenarios.stderr)
+    );
+    let ver2_json: serde_json::Value = serde_json::from_slice(&verify_r2_scenarios.stdout).unwrap();
+    assert_eq!(ver2_json["verified_recorded"], true);
+    assert_eq!(ver2_json["scenarios"].as_array().unwrap().len(), 1);
+    assert_eq!(ver2_json["scenarios"][0]["ok"], true);
 
     // 5. Preview `r2--notes.apps.topix.test` ALREADY sees `Prod Note 1` via CoW fork,
     //    and inserting `Preview Dirty Note` into `r2--notes` does NOT pollute production `notes`!
@@ -846,7 +932,8 @@ async fn e2e_real_unionid_cow_and_calcit_wasi_http_component_when_available() {
         .unwrap();
     assert_eq!(preview_list["env"], "preview");
     assert_eq!(preview_list["revision"], "r2");
-    assert_eq!(preview_list["notes"].as_array().unwrap().len(), 2);
+    // CoW preview r2 has: 1 inherited Prod Note + 1 regression-probe from 01-notes-crud.cirru + 1 Preview Dirty Note = 3!
+    assert_eq!(preview_list["notes"].as_array().unwrap().len(), 3);
 
     let prod_list_before_promote: serde_json::Value = http
         .get(format!("{cercis_url}/api/notes"))

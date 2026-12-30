@@ -18,6 +18,14 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub mod testing;
+
+pub use testing::{
+    BehaviorScenario, BehaviorStep, DestructiveMigrationFinding, MigrationDiffReport,
+    TableRowDelta, detect_destructive_migrations, eval_behavior_assertion, interpolate_json_value,
+    interpolate_vars, json_partial_match, resolve_json_path,
+};
+
 /// Reserved subdomains that cannot be used as application slugs.
 pub const RESERVED_APP_SLUGS: &[&str] = &[
     "admin",
@@ -384,6 +392,8 @@ pub struct RevisionRecord {
     pub verify_summary: Option<String>,
     #[serde(default)]
     pub pre_promote_backup_db: Option<String>,
+    #[serde(default)]
+    pub migration_diff: Option<MigrationDiffReport>,
     pub expires_at_ms: Option<i64>,
     pub created_by: u64,
     pub created_at_ms: i64,
@@ -528,6 +538,7 @@ pub struct ManifestTestSection {
     pub health_path: Option<String>,
     pub expect_status: Option<u16>,
     pub smoke_cmd: Option<String>,
+    pub scenarios_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -590,6 +601,7 @@ impl CercisManifest {
                 health_path: edn_opt_string(t, &["health-path", "health_path"])?,
                 expect_status,
                 smoke_cmd: edn_opt_string(t, &["smoke-cmd", "smoke_cmd"])?,
+                scenarios_dir: edn_opt_string(t, &["scenarios-dir", "scenarios_dir"])?,
             }
         } else {
             ManifestTestSection::default()
@@ -679,6 +691,9 @@ impl CercisManifest {
         }
         if let Some(v) = &self.test.smoke_cmd {
             test_entries.push((Edn::tag("smoke-cmd"), Edn::str(v.as_str())));
+        }
+        if let Some(v) = &self.test.scenarios_dir {
+            test_entries.push((Edn::tag("scenarios-dir"), Edn::str(v.as_str())));
         }
 
         let egress_list: Vec<Edn> = self

@@ -14,5 +14,6 @@
     :local-cmd "|calcit calcit.cirru --check-only"
     :health-path |/api/health
     :expect-status 200
+    :scenarios-dir |tests
   :runtime $ {}
     :allowed-egress-origins $ []

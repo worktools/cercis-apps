@@ -6,13 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use cercis_core::{CercisError, MigrationScript, Result, now_ms, sha256_hex};
+use cercis_core::{CercisError, MigrationDiffReport, MigrationScript, Result, now_ms, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppliedMigrationsReport {
     pub applied: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(default)]
+    pub diff: MigrationDiffReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,8 +272,57 @@ impl UnionIdClient {
         Ok(value)
     }
 
+    /// Snapshot user table names and row counts (excluding internal `_` tables such as `_cercis_migrations`).
+    pub async fn snapshot_table_counts(
+        &self,
+        db_token: &str,
+        req_prefix: &str,
+    ) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        let payload = serde_json::json!({
+            "version": 1,
+            "request_id": format!("{req_prefix}-introspect-tables"),
+            "query": "",
+            "introspect": "tables",
+        });
+        let Ok(resp) = self
+            .http
+            .post(format!("{}/v1/query", self.base_url))
+            .bearer_auth(db_token)
+            .json(&payload)
+            .send()
+            .await
+        else {
+            return counts;
+        };
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            return counts;
+        };
+        let table_names = extract_introspected_table_names(&val);
+        for table in table_names {
+            if table.starts_with('_') {
+                continue;
+            }
+            if let Ok(q_resp) = self
+                .execute_query(
+                    db_token,
+                    &format!("{req_prefix}-count-{table}"),
+                    &format!("from {table}"),
+                )
+                .await
+            {
+                let row_count = q_resp
+                    .get("rows")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                counts.insert(table, row_count);
+            }
+        }
+        counts
+    }
+
     /// Incrementally apply ordered, checksummed [`MigrationScript`]s using an in-DB
-    /// `_cercis_migrations` ledger table.
+    /// `_cercis_migrations` ledger table, capturing pre/post table & row-count diff.
     pub async fn apply_incremental_migrations(
         &self,
         db_token: &str,
@@ -281,6 +332,10 @@ impl UnionIdClient {
         if migrations.is_empty() {
             return Ok(AppliedMigrationsReport::default());
         }
+
+        let before_counts = self
+            .snapshot_table_counts(db_token, &format!("{req_prefix}-before"))
+            .await;
 
         let applied_map = match self
             .execute_query(
@@ -361,8 +416,37 @@ impl UnionIdClient {
             report.applied.push(name.to_owned());
         }
 
+        let after_counts = self
+            .snapshot_table_counts(db_token, &format!("{req_prefix}-after"))
+            .await;
+        report.diff = MigrationDiffReport::from_counts(&before_counts, &after_counts);
+
         Ok(report)
     }
+}
+
+fn extract_introspected_table_names(resp: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let candidates = resp
+        .pointer("/introspection/tables")
+        .or_else(|| resp.get("tables"))
+        .or_else(|| resp.pointer("/introspect/tables"))
+        .or_else(|| resp.get("rows"))
+        .and_then(serde_json::Value::as_array);
+    if let Some(arr) = candidates {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                names.push(s.to_owned());
+            } else if let Some(s) = item.get("name").and_then(serde_json::Value::as_str) {
+                names.push(s.to_owned());
+            } else if let Some(s) = extract_unid_text(item, "name") {
+                names.push(s.to_owned());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn parse_migration_ledger_rows(resp: &serde_json::Value) -> BTreeMap<String, String> {

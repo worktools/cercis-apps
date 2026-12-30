@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use cercis_core::{
-    AppMemberRole, CercisManifest, ManifestAppSection, ManifestBuildSection,
-    ManifestRuntimeSection, ManifestTestSection, MigrationScript,
+    AppMemberRole, BehaviorScenario, CercisManifest, ManifestAppSection, ManifestBuildSection,
+    ManifestRuntimeSection, ManifestTestSection, MigrationScript, eval_behavior_assertion,
+    interpolate_json_value, interpolate_vars, json_partial_match, resolve_json_path,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use flate2::Compression;
@@ -159,6 +160,9 @@ enum Commands {
         /// Skip running `[test].local_cmd` from cercis.toml before deploying.
         #[arg(long)]
         skip_test: bool,
+        /// Explicitly allow destructive migration statements (`drop table`, unfiltered `delete`, etc.).
+        #[arg(long)]
+        allow_destructive: bool,
         /// Preview TTL in hours before automatic CoW branch GC (0 = no expiry).
         #[arg(long, default_value_t = 72)]
         ttl_hours: u64,
@@ -177,16 +181,19 @@ enum Commands {
         /// Bypass `require_verified` gate on the target application.
         #[arg(long)]
         skip_verify: bool,
+        /// Explicitly confirm promoting a revision whose CoW migration reported destructive data loss.
+        #[arg(long)]
+        allow_destructive: bool,
     },
     /// Roll back an application to its previous archived production revision.
     Rollback { slug: String },
-    /// Smoke-verify a live production app or a specific CoW preview revision and inspect runtime logs.
+    /// Smoke-verify a live production app or a specific CoW preview revision and replay `tests/*.cirru` scenarios.
     Verify {
         slug: String,
-        /// Project directory containing optional `cercis.toml` `[test]` defaults.
+        /// Project directory containing optional `cercis.cirru` / `cercis.toml` `[test]` defaults.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        /// Verify a specific preview revision (`r<seq>--<slug>`) instead of active production.
+        /// Verify a specific preview revision (`rev<seq>--<slug>`) instead of active production.
         #[arg(long)]
         revision: Option<u64>,
         #[arg(long)]
@@ -196,6 +203,15 @@ enum Commands {
         /// Optional local smoke-test command run against `CERCIS_TARGET_URL` & `CERCIS_VIRTUAL_HOST`.
         #[arg(long)]
         smoke_cmd: Option<String>,
+        /// Directory containing declarative Cirru EDN behavior scenarios (`*.cirru`).
+        #[arg(long)]
+        scenarios_dir: Option<PathBuf>,
+        /// Skip replaying `tests/*.cirru` behavior scenarios.
+        #[arg(long)]
+        skip_scenarios: bool,
+        /// Allow mutating behavior scenarios (`POST`/`PUT`/`PATCH`/`DELETE`) to run against live production.
+        #[arg(long)]
+        allow_prod_mutations: bool,
     },
     /// Fetch recent WASI HTTP request and stderr/trap logs for an application.
     Logs {
@@ -762,6 +778,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                             health_path: Some("/api/health".into()),
                             expect_status: Some(200),
                             smoke_cmd: None,
+                            scenarios_dir: Some("tests".into()),
                         },
                         runtime: ManifestRuntimeSection::default(),
                     };
@@ -988,6 +1005,7 @@ allowed_egress_origins = []
             create_if_missing,
             skip_build,
             skip_test,
+            allow_destructive,
             ttl_hours,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
@@ -1138,6 +1156,7 @@ allowed_egress_origins = []
                         "migration_source": migration_source,
                         "migrations": ordered_migrations,
                         "promote": promote,
+                        "allow_destructive": allow_destructive,
                         "ttl_hours": ttl_hours,
                     })),
                 )
@@ -1256,6 +1275,7 @@ allowed_egress_origins = []
             revision,
             comment,
             skip_verify,
+            allow_destructive,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
             let res = auth
@@ -1266,6 +1286,7 @@ allowed_egress_origins = []
                         "revision_seq": revision,
                         "comment": comment,
                         "skip_verify": skip_verify,
+                        "allow_destructive": allow_destructive,
                     })),
                 )
                 .await?;
@@ -1316,6 +1337,9 @@ allowed_egress_origins = []
             path,
             expect_status,
             smoke_cmd,
+            scenarios_dir,
+            skip_scenarios,
+            allow_prod_mutations,
         } => {
             let auth = ResolvedAuth::from_cli(&cli, &creds_path, true)?;
             let manifest = CercisManifest::load_from_dir(dir)
@@ -1406,6 +1430,44 @@ allowed_egress_origins = []
                 ));
             }
 
+            let mut scenario_reports = Vec::new();
+            let resolved_scenarios_dir = if *skip_scenarios {
+                None
+            } else {
+                scenarios_dir
+                    .clone()
+                    .or_else(|| {
+                        manifest
+                            .as_ref()
+                            .and_then(|m| m.test.scenarios_dir.as_ref())
+                            .map(|p| dir.join(p))
+                    })
+                    .filter(|p| p.is_dir())
+            };
+            if let Some(s_dir) = resolved_scenarios_dir {
+                let loaded = BehaviorScenario::load_dir(&s_dir).map_err(|e| e.to_string())?;
+                if revision.is_none()
+                    && !*allow_prod_mutations
+                    && loaded.iter().any(|(_, sc)| sc.has_mutating_steps())
+                {
+                    return Err(format!(
+                        "refusing to run mutating behavior scenarios from '{}' against live production; pass `--revision <seq>` to replay safely on a CoW preview branch (or `--allow-prod-mutations` to override)",
+                        s_dir.display()
+                    ));
+                }
+                for (file_path, scenario) in loaded {
+                    let rep = run_behavior_scenario(
+                        &auth.http,
+                        &target_base_url,
+                        is_local_dev.then_some(virtual_host.as_str()),
+                        &file_path,
+                        &scenario,
+                    )
+                    .await?;
+                    scenario_reports.push(rep);
+                }
+            }
+
             let mut smoke_ran = false;
             if let Some(cmd) = &effective_smoke_cmd {
                 let rev_str = revision
@@ -1428,8 +1490,13 @@ allowed_egress_origins = []
             });
             let mut verified_recorded = false;
             if let Some(seq) = resolved_seq {
+                let scenario_tag = if scenario_reports.is_empty() {
+                    String::new()
+                } else {
+                    format!(" + {} scenarios PASS", scenario_reports.len())
+                };
                 let summary_text = format!(
-                    "HTTP {actual_status} on {clean_path} ({elapsed_ms}ms){}",
+                    "HTTP {actual_status} on {clean_path} ({elapsed_ms}ms){scenario_tag}{}",
                     if smoke_ran { " + smoke_cmd PASS" } else { "" }
                 );
                 let _ = auth
@@ -1454,16 +1521,22 @@ allowed_egress_origins = []
                 "actual_status": actual_status,
                 "served_revision": served_rev,
                 "latency_ms": elapsed_ms,
+                "scenarios": scenario_reports,
                 "smoke_ran": smoke_ran,
                 "verified_recorded": verified_recorded,
                 "body_preview": body_preview,
                 "recent_logs": recent_logs,
             });
+            let scenario_human = if scenario_reports.is_empty() {
+                String::new()
+            } else {
+                format!(", {} scenarios passed", scenario_reports.len())
+            };
             print_output(
                 format,
                 &report,
                 &format!(
-                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms{})",
+                    "PASS {virtual_host}{clean_path} -> HTTP {actual_status} ({served_rev}, {elapsed_ms}ms{scenario_human}{})",
                     if verified_recorded { ", verified" } else { "" }
                 ),
             );
@@ -1580,6 +1653,125 @@ fn try_open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+async fn run_behavior_scenario(
+    http: &reqwest::Client,
+    target_base_url: &str,
+    local_virtual_host: Option<&str>,
+    file_path: &Path,
+    scenario: &BehaviorScenario,
+) -> Result<serde_json::Value, String> {
+    let mut vars: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut step_results = Vec::with_capacity(scenario.steps.len());
+
+    for (idx, step) in scenario.steps.iter().enumerate() {
+        let method = reqwest::Method::from_bytes(step.method.as_bytes()).map_err(|e| {
+            format!(
+                "scenario '{}' step {}: invalid method: {e}",
+                scenario.name,
+                idx + 1
+            )
+        })?;
+        let raw_path = interpolate_vars(&step.path, &vars);
+        let clean_path = if raw_path.starts_with('/') {
+            raw_path
+        } else {
+            format!("/{raw_path}")
+        };
+        let url = format!("{target_base_url}{clean_path}");
+        let mut req = http.request(method, &url);
+        if let Some(vh) = local_virtual_host {
+            req = req.header("x-cercis-host", vh);
+        }
+        for (hk, hv) in &step.headers {
+            req = req.header(hk, interpolate_vars(hv, &vars));
+        }
+        if let Some(body) = &step.body {
+            req = req.json(&interpolate_json_value(body, &vars));
+        }
+
+        let started = Instant::now();
+        let resp = req.send().await.map_err(|e| {
+            format!(
+                "scenario '{}' step '{}' ({} {}) failed: {e}",
+                scenario.name, step.name, step.method, clean_path
+            )
+        })?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+
+        if status != step.expect_status {
+            return Err(format!(
+                "scenario '{}' step '{}' ({} {}): expected HTTP {}, got {status} (body: {})",
+                scenario.name,
+                step.name,
+                step.method,
+                clean_path,
+                step.expect_status,
+                text.chars().take(240).collect::<String>()
+            ));
+        }
+
+        let needs_json =
+            step.expect_json.is_some() || !step.capture.is_empty() || step.assert_expr.is_some();
+        let parsed_json = if needs_json {
+            Some(
+                serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+                    format!(
+                        "scenario '{}' step '{}': response is not valid JSON: {e} (body: {})",
+                        scenario.name,
+                        step.name,
+                        text.chars().take(200).collect::<String>()
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+
+        if let (Some(expected), Some(actual)) = (&step.expect_json, &parsed_json) {
+            json_partial_match(actual, expected).map_err(|e| {
+                format!(
+                    "scenario '{}' step '{}': JSON expectation failed: {e}",
+                    scenario.name, step.name
+                )
+            })?;
+        }
+
+        if let (Some(expr), Some(actual)) = (&step.assert_expr, &parsed_json) {
+            eval_behavior_assertion(expr, actual, &vars)
+                .map_err(|e| format!("scenario '{}' step '{}': {e}", scenario.name, step.name))?;
+        }
+
+        if let Some(actual) = &parsed_json {
+            for (var_name, json_path) in &step.capture {
+                let val = resolve_json_path(actual, json_path).ok_or_else(|| {
+                    format!(
+                        "scenario '{}' step '{}': capture path '{json_path}' not found in response",
+                        scenario.name, step.name
+                    )
+                })?;
+                vars.insert(var_name.clone(), val);
+            }
+        }
+
+        step_results.push(serde_json::json!({
+            "name": step.name,
+            "method": step.method,
+            "path": clean_path,
+            "status": status,
+            "latency_ms": elapsed_ms,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "file": file_path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        "name": scenario.name,
+        "ok": true,
+        "steps": step_results,
+    }))
 }
 
 fn run_local_shell_cmd(
