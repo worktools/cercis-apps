@@ -210,14 +210,14 @@
         if (inp) { inp.value = ""; inp.click(); }
       };
       document.addEventListener("click", function (ev) {
-        var target = ev.target && ev.target.closest ? ev.target.closest("[data-pick-file],[data-copy-text]") : null;
+        var target = ev.target && ev.target.closest ? ev.target.closest("[data-pickfile],[data-copytext]") : null;
         if (!target) return;
-        if (target.hasAttribute("data-pick-file")) {
+        if (target.hasAttribute("data-pickfile")) {
           window.__copyboardPickFile();
           return;
         }
-        if (target.hasAttribute("data-copy-text")) {
-          window.__copyboardCopy(target.getAttribute("data-copy-text") || "");
+        if (target.hasAttribute("data-copytext")) {
+          window.__copyboardCopy(target.getAttribute("data-copytext") || "");
         }
       });
       var picker = document.getElementById("cercis-file-picker");

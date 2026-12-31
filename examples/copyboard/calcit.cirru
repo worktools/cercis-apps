@@ -634,7 +634,7 @@
                             {} $ :on-click $ on-op (UiOp :create-text)
                             <> "|保存到云剪贴板"
                           button
-                            {} (:class-name |blue) (:data-pick-file |1)
+                            {} (:class-name |blue) (:data-pickfile |1)
                             <> "|上传图片 / 文件"
                         div
                           {} $ :class-name |drop-hint
@@ -711,7 +711,7 @@
                   div
                     {} $ :class-name |row
                     button
-                      {} (:class-name |blue) (:data-copy-text copy-val)
+                      {} (:class-name |blue) (:data-copytext copy-val)
                       <> $ if (or is-img is-file) "|复制链接" "|复制文本"
                     if
                       and (or is-img is-file)
