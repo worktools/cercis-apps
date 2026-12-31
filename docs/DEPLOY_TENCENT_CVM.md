@@ -1,4 +1,6 @@
-# 腾讯云 CVM (XFS Reflink) + DNSPod 部署指南
+# 腾讯云 CVM (XFS Reflink) + DNSPod 部署参考
+
+> 通用自托管与 5 分钟 Docker Compose 快速试用请先阅读 [docs/DEPLOYMENT.md](./DEPLOYMENT.md)。
 
 本文说明如何在单台腾讯云 Linux 虚拟机（Ubuntu 24.04 / Linux 6.8+）上完成 `cercis-apps` + `unionid v0.16.0` + DNSPod 单层泛域名 HTTPS 的生产部署。
 
@@ -130,14 +132,14 @@ metadata:
   name: cercis-global-config
   namespace: cercis-apps
 data:
-  CERCIS_COS_BUCKET: "tiye-cn-1306748783"
+  CERCIS_COS_BUCKET: "<your-bucket-1250000000>"
   CERCIS_COS_REGION: "ap-shanghai"
   CERCIS_COS_PREFIX: "cercis/"
-  CERCIS_COS_SUBACCOUNT: "100057088201(cercis)"
-  CERCIS_COS_CDN_BASE_URL: "https://cos-sh.tiye.me"
+  CERCIS_COS_SUBACCOUNT: "<your-subaccount-note>"
+  CERCIS_COS_CDN_BASE_URL: "https://cdn.example.com"
 ```
 
-2. **仅将子账号密钥保存在本地 Git 忽略的 `.env` 文件（如 `~/services-ja/secrets/cercis-cos.env`）并提交为 K3s `Secret`**：
+2. **仅将子账号密钥保存在本地 Git 忽略的 `.env` 文件（如 `./cercis-cos.env`）并提交为 K3s `Secret`**：
 
 ```dotenv
 CERCIS_COS_SECRET_ID=<填入子账号 SecretId>
@@ -145,10 +147,6 @@ CERCIS_COS_SECRET_KEY=<填入子账号 SecretKey>
 ```
 
 ```bash
-# 在 ~/services-ja 声明式运维目录直接执行：
-cd ~/services-ja && ./ctl sync-cercis
-
-# 或直接通过 kubectl 提交：
 kubectl -n cercis-apps create secret generic cercis-cos-secrets \
   --from-env-file=./cercis-cos.env --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f deploy/k3s/cercis-apps.yaml

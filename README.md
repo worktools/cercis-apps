@@ -17,7 +17,7 @@
    - **数据库**：`unionid server --db-dir` 按需懒加载单文件 `.redb`，空闲自动关闭释放内存与文件锁。
 5. **DNSPod 友好的单层泛域名路由**：配置 `cercis.<domain>`、`apps.<domain>` 与 `*.apps.<domain>` 三条 A 记录及单张证书，即可同时提供双控制台入口与无限应用/CoW 预览分支，与根域既有子域零冲突。
 6. **多用户、项目级 RBAC、验证门禁与审批扩展点**：内置用户注册/登录（首用户自动成为 `Admin`）、应用成员角色（`Owner` / `Maintainer` / `Viewer`）、Personal Access Token、审计日志、有序增量 `_cercis_migrations` 账本、`--require-verified` 发布门禁与审批流。
-7. **Respo + Calcit 原生体验**：管理控制台基于 `Respo` + `Respo-UI` + `Respo-WebMCP` 构建；项目清单优先使用 Cirru EDN（`cercis.cirru`）并兼容 `cercis.toml`；官方示例 `examples/calcit-fullstack-notes` 展示**单一 `calcit.cirru` 双入口（`:web` + `:http`）**共享前后端强类型数据模型。
+7. **Respo + Calcit 原生体验**：管理控制台基于 `Respo` + `Respo-UI` + `Respo-WebMCP` 构建；项目清单优先使用 Cirru EDN（`cercis.cirru`）并兼容 `cercis.toml`；官方示例 `examples/calcit-fullstack-notes` 与 `examples/copyboard` 展示**单一 `calcit.cirru` 双入口（`:web` + `:http`）**共享前后端强类型数据模型。
 
 ## 文档索引（GitHub / Raw Markdown）
 
@@ -25,30 +25,34 @@
 
 | 文档 | GitHub 页面 | Raw Markdown（供 CLI / AI Agent 直读） |
 | --- | --- | --- |
+| **自托管与快速试用部署指南**（Docker Compose / k3s / Caddy） | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/DEPLOYMENT.md` |
 | **应用接入与 CLI 开发指南**（`cercis.cirru`、迁移、`tests/*.cirru`） | [docs/APP_ONBOARDING.md](docs/APP_ONBOARDING.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/APP_ONBOARDING.md` |
 | **应用级独立鉴权指南**（`/_cercis/auth/*` 与 `_cercis_auth_*` 表） | [docs/APP_AUTH.md](docs/APP_AUTH.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/APP_AUTH.md` |
-| **腾讯云 CVM / k3s + Caddy 部署指南** | [docs/DEPLOY_TENCENT_CVM.md](docs/DEPLOY_TENCENT_CVM.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/DEPLOY_TENCENT_CVM.md` |
+| **腾讯云 CVM / k3s + DNSPod 部署参考** | [docs/DEPLOY_TENCENT_CVM.md](docs/DEPLOY_TENCENT_CVM.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/DEPLOY_TENCENT_CVM.md` |
 | **架构与技术规范** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | `https://raw.githubusercontent.com/worktools/cercis-apps/main/docs/ARCHITECTURE.md` |
 
-## 快速接入（CLI 工作流）
+## 5 分钟快速试用（Docker + CLI）
 
 ```bash
-# 1. 安装 CLI 并通过浏览器授权登录控制面
+# 1. 启动本地服务端（详见 docs/DEPLOYMENT.md）
+cp deploy/.env.example deploy/.env
+# 将 deploy/.env 中的三个密钥替换为 openssl rand -hex 32 生成的随机值
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+
+# 2. 安装 CLI 并通过浏览器授权登录控制面
 cargo install --git https://github.com/worktools/cercis-apps.git cercis-cli
-cercis login --server-url https://cercis.topix.im
+cercis login --server-url http://localhost:7900
 
-# 2. 部署隔离 CoW 预览分支（自动执行本地检查、构建与增量迁移）
-cercis deploy --dir examples/calcit-fullstack-notes --create-if-missing --summary "Initial snapshot"
+# 3. 部署隔离 CoW 预览分支并自动重放 tests/*.cirru 行为回归
+cercis deploy --dir examples/calcit-fullstack-notes --create-if-missing --verify --summary "Initial snapshot"
 
-# 3. 在隔离 CoW 预览分支上重放 tests/*.cirru 行为回归并标记 verified
-cercis verify notes --revision 1 --dir examples/calcit-fullstack-notes
-
-# 4. 原子提升为主版本（或一键回滚 cercis rollback notes）
+# 4. 原子提升为主版本，并执行健康自检（或一键回滚 cercis rollback notes）
 cercis promote notes 1
+cercis doctor notes
 ```
 
 ## 限制
 
 - 当前为单机轻量架构，存储基于本机 XFS（`reflink=1`）或 APFS 文件系统，跨机高可用需配合定时增量备份（`deploy/scripts/backup-cron.sh`）。
-- 前端静态产物首期由本机内容寻址目录直出，对象存储（腾讯云 COS / S3）扩展见 `cercis-storage::BlobStore` 的 `TODO(storage-cos-s3)`。
+- 静态资源默认由本机内容寻址目录直出，如需 CDN 加速与应用内文件直传（`/_cercis/files/presign`）可按 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 配置全局腾讯云 COS 环境变量。
 - WASI 后端组件首期要求符合标准 `wasi:http/proxy@0.2.x`，默认仅允许出站访问本机 `unionid` 实例及应用显式配置的外网域名白名单。

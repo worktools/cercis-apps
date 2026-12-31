@@ -1,0 +1,95 @@
+# Cercis Apps — Docker Compose 快速试用与单机部署配置
+# 复制 deploy/.env.example 为 deploy/.env 后执行：
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+
+services:
+  cercis-init:
+    image: ${CERCIS_IMAGE:-ghcr.io/worktools/cercis-apps:latest}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /data/cercis/unionid-dbs /data/cercis/platform
+        /usr/local/bin/cercis-server \
+          --data-dir /data/cercis/platform \
+          --unionid-tokens-file /data/cercis/boot-tokens.txt \
+          --sync-tokens-only
+    environment:
+      CERCIS_MASTER_KEY: ${CERCIS_MASTER_KEY:?set CERCIS_MASTER_KEY in deploy/.env}
+      CERCIS_UNIONID_ADMIN_TOKEN: ${CERCIS_UNIONID_ADMIN_TOKEN:?set CERCIS_UNIONID_ADMIN_TOKEN in deploy/.env}
+      CERCIS_UNIONID_SEED_TOKEN: ${CERCIS_UNIONID_SEED_TOKEN:?set CERCIS_UNIONID_SEED_TOKEN in deploy/.env}
+    volumes:
+      - ${CERCIS_DATA_DIR:-./cercis-data}:/data/cercis
+    restart: "no"
+
+  unionid:
+    image: ${CERCIS_IMAGE:-ghcr.io/worktools/cercis-apps:latest}
+    entrypoint: ["/usr/local/bin/unionid"]
+    command:
+      - server
+      - --db-dir
+      - /data/cercis/unionid-dbs
+      - --tokens-file
+      - /data/cercis/boot-tokens.txt
+      - --admin-token-env
+      - CERCIS_UNIONID_ADMIN_TOKEN
+      - --no-tcp
+      - --http-addr
+      - 0.0.0.0:7879
+      - --idle-close-secs
+      - "60"
+    depends_on:
+      cercis-init:
+        condition: service_completed_successfully
+    environment:
+      CERCIS_UNIONID_ADMIN_TOKEN: ${CERCIS_UNIONID_ADMIN_TOKEN}
+    volumes:
+      - ${CERCIS_DATA_DIR:-./cercis-data}:/data/cercis
+    restart: unless-stopped
+
+  cercis-server:
+    image: ${CERCIS_IMAGE:-ghcr.io/worktools/cercis-apps:latest}
+    command:
+      - --listen
+      - 0.0.0.0:7900
+      - --base-domain
+      - ${CERCIS_BASE_DOMAIN:-apps.localhost}
+      - --console-hosts
+      - ${CERCIS_CONSOLE_HOSTS:-cercis.localhost,localhost,127.0.0.1}
+      - --public-scheme
+      - ${CERCIS_PUBLIC_SCHEME:-http}
+      - --data-dir
+      - /data/cercis/platform
+      - --web-dist
+      - /opt/cercis/web/dist
+      - --unionid-url
+      - http://unionid:7879
+      - --unionid-seed-db
+      - _empty
+      - --unionid-tokens-file
+      - /data/cercis/boot-tokens.txt
+    depends_on:
+      cercis-init:
+        condition: service_completed_successfully
+      unionid:
+        condition: service_started
+    environment:
+      CERCIS_MASTER_KEY: ${CERCIS_MASTER_KEY}
+      CERCIS_UNIONID_ADMIN_TOKEN: ${CERCIS_UNIONID_ADMIN_TOKEN}
+      CERCIS_UNIONID_SEED_TOKEN: ${CERCIS_UNIONID_SEED_TOKEN}
+      # 可选：全局对象存储 / CDN 加速（留空则由本机直出静态文件）
+      CERCIS_COS_BUCKET: ${CERCIS_COS_BUCKET:-}
+      CERCIS_COS_REGION: ${CERCIS_COS_REGION:-}
+      CERCIS_COS_PREFIX: ${CERCIS_COS_PREFIX:-cercis/}
+      CERCIS_COS_CDN_BASE_URL: ${CERCIS_COS_CDN_BASE_URL:-}
+      CERCIS_COS_SECRET_ID: ${CERCIS_COS_SECRET_ID:-}
+      CERCIS_COS_SECRET_KEY: ${CERCIS_COS_SECRET_KEY:-}
+    ports:
+      - "${CERCIS_HOST_PORT:-7900}:7900"
+    volumes:
+      - ${CERCIS_DATA_DIR:-./cercis-data}:/data/cercis
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7900/api/v1/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
