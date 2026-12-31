@@ -1,0 +1,14 @@
+type Snippet =
+  id int
+  owner text
+  kind text
+  content text
+  file_name text
+  mime_type text
+  file_size int
+  file_url text
+  pinned bool
+  created_at_ms int
+
+table snippets Snippet
+  key id

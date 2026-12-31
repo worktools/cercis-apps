@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#F44E5C" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='40 22 464 464'%3E%3Cdefs%3E%3Cmask id='m'%3E%3Crect width='600' height='600' fill='white'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='black' stroke='black' stroke-width='36'/%3E%3C/mask%3E%3C/defs%3E%3Cpath d='M346 72C272 58 178 72 136 108C100 138 76 226 68 286C62 326 86 348 144 344C198 340 246 324 292 296C242 300 188 304 148 298C118 294 114 278 120 244C130 188 152 138 182 118C216 96 282 84 346 72Z' fill='%23F44E5C' mask='url(%23m)'/%3E%3Cpath d='M452 192C368 158 266 164 214 202C170 234 138 332 134 396C130 452 172 474 252 466C322 458 386 436 438 398C378 408 312 414 256 408C212 404 204 384 214 342C226 286 250 238 284 218C324 196 390 194 452 192Z' fill='%237B8CFF'/%3E%3Cpath d='M442 28C458 76 458 76 506 92C458 108 458 108 442 156C426 108 426 108 378 92C426 76 426 76 442 28Z' fill='%23FACC15'/%3E%3C/svg%3E" type="image/svg+xml" />
+  <title>Copyboard · Cercis Cloud Clipboard</title>
+  <style>
+    :root {
+      --bg: #f8fafd;
+      --card: #ffffff;
+      --border: #e4eaf3;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --coral: #f44e5c;
+      --coral-hover: #e13b4b;
+      --coral-soft: #fff1f2;
+      --blue: #7b8cff;
+      --blue-ink: #4f46e5;
+      --blue-soft: #eef2ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+      background:
+        radial-gradient(circle at 90% 6%, rgba(123, 140, 255, 0.11), transparent 34%),
+        radial-gradient(circle at 8% 92%, rgba(244, 78, 92, 0.08), transparent 34%),
+        var(--bg);
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    .wrap { max-width: 780px; margin: 20px auto; padding: 0 14px 48px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px 18px;
+      margin-bottom: 12px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+    }
+    .topbar { position: relative; overflow: hidden; box-shadow: 0 6px 24px rgba(15, 23, 42, 0.05); }
+    .topbar::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 3px;
+      background: linear-gradient(90deg, var(--coral), var(--blue));
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .between { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    input, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    input:focus, textarea:focus {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px rgba(123, 140, 255, 0.2);
+    }
+    textarea { resize: vertical; min-height: 84px; line-height: 1.5; }
+    button {
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: var(--coral);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover { background: var(--coral-hover); }
+    button.sec { background: #f1f5f9; color: var(--ink); border-color: var(--border); }
+    button.sec:hover { background: #e2e8f0; }
+    button.blue { background: var(--blue-soft); color: var(--blue-ink); }
+    button.blue:hover { background: #e0e7ff; }
+    button.danger { background: var(--coral-soft); color: #be123c; }
+    button.danger:hover { background: #ffe4e6; }
+    .clip-text {
+      margin: 8px 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 14px;
+      line-height: 1.6;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .clip-img {
+      display: block;
+      max-width: 100%;
+      max-height: 360px;
+      margin-top: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      object-fit: contain;
+      background: #f8fafc;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--blue-soft);
+      color: var(--blue-ink);
+    }
+    .badge-pin { background: #fef9c3; color: #a16207; }
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.2);
+      z-index: 99;
+      display: none;
+    }
+    .drop-hint {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="toast" class="toast"></div>
+  <input id="cercis-file-picker" type="file" style="display:none" />
+  <script>
+    (function () {
+      function showToast(msg) {
+        var el = document.getElementById("toast");
+        if (!el) return;
+        el.textContent = msg;
+        el.style.display = "block";
+        clearTimeout(window.__cbToastTimer);
+        window.__cbToastTimer = setTimeout(function () { el.style.display = "none"; }, 2200);
+      }
+      window.__copyboardCopy = function (text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            showToast("已复制到剪贴板");
+          }).catch(function () {
+            showToast("复制失败，请手动选中复制");
+          });
+        } else {
+          showToast("浏览器不支持自动复制");
+        }
+      };
+      async function uploadFileViaCercis(file) {
+        var tok = localStorage.getItem("cercis_app_token") || "";
+        if (!tok) { showToast("请先登录后再上传文件"); return; }
+        var name = file.name || ("paste-" + Date.now() + ".png");
+        var mime = file.type || "application/octet-stream";
+        showToast("正在上传 " + name + " ...");
+        try {
+          var pre = await fetch("/_cercis/files/presign", {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: "Bearer " + tok },
+            body: JSON.stringify({ filename: name, content_type: mime, size: file.size || 0 })
+          }).then(function (r) { return r.json(); });
+          if (!pre || !pre.ok) {
+            showToast((pre && pre.error && pre.error.message) || "获取上传地址失败");
+            return;
+          }
+          var putHeaders = Object.assign({}, pre.headers || {});
+          var putResp = await fetch(pre.upload_url, { method: "PUT", headers: putHeaders, body: file });
+          if (!putResp.ok) {
+            showToast("上传对象存储失败 (HTTP " + putResp.status + ")");
+            return;
+          }
+          var kind = mime.indexOf("image/") === 0 ? "image" : "file";
+          var save = await fetch("/api/snippets", {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: "Bearer " + tok },
+            body: JSON.stringify({
+              kind: kind,
+              content: name,
+              file_name: name,
+              mime_type: mime,
+              file_size: file.size || 0,
+              file_url: pre.cdn_url
+            })
+          }).then(function (r) { return r.json(); });
+          if (!save || !save.ok) {
+            showToast((save && save.error && save.error.message) || "保存记录失败");
+            return;
+          }
+          showToast("上传成功：" + name);
+          window.dispatchEvent(new CustomEvent("cercis-copyboard-refresh"));
+        } catch (err) {
+          showToast("上传出错：" + String(err));
+        }
+      }
+      window.__copyboardPickFile = function () {
+        var inp = document.getElementById("cercis-file-picker");
+        if (inp) { inp.value = ""; inp.click(); }
+      };
+      document.addEventListener("click", function (ev) {
+        var target = ev.target && ev.target.closest ? ev.target.closest("[data-pick-file],[data-copy-text]") : null;
+        if (!target) return;
+        if (target.hasAttribute("data-pick-file")) {
+          window.__copyboardPickFile();
+          return;
+        }
+        if (target.hasAttribute("data-copy-text")) {
+          window.__copyboardCopy(target.getAttribute("data-copy-text") || "");
+        }
+      });
+      var picker = document.getElementById("cercis-file-picker");
+      if (picker) {
+        picker.addEventListener("change", function (ev) {
+          var f = ev.target && ev.target.files && ev.target.files[0];
+          if (f) uploadFileViaCercis(f);
+        });
+      }
+      window.addEventListener("paste", function (ev) {
+        var items = ev.clipboardData && ev.clipboardData.items;
+        if (!items) return;
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].kind === "file") {
+            var f = items[i].getAsFile();
+            if (f) {
+              ev.preventDefault();
+              uploadFileViaCercis(f);
+              return;
+            }
+          }
+        }
+      });
+      function report(msg, stack) {
+        try {
+          fetch("/_cercis/telemetry/error", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              message: String(msg || "unknown frontend error").slice(0, 600),
+              stack: stack ? String(stack).slice(0, 1200) : "",
+              path: location.pathname
+            })
+          }).catch(function () {});
+        } catch (_) {}
+      }
+      window.addEventListener("error", function (e) { report(e.message || String(e), e.error && e.error.stack); });
+      window.addEventListener("unhandledrejection", function (e) {
+        var r = e.reason;
+        report(r && r.message ? r.message : String(r), r && r.stack);
+      });
+    })();
+  </script>
+  <script type="module" src="./main.mjs"></script>
+</body>
+</html>
