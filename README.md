@@ -5,7 +5,9 @@
 > **状态**：`experimental` · 单机轻量全栈快照应用平台（Static Frontend + Standard `wasi:http/proxy@0.2` Backend + [`unionid`](https://github.com/worktools/unionid) `v0.16.0` Copy-on-Write Database Branching）
 
 在线浏览 Calcit 源码（Calcit Viewer）：
-- 平台管理控制台（`web/`）：<a href="https://repo.calcit-lang.org/calcit-viewer/?repo=worktools/cercis-apps" target="_blank" rel="noopener noreferrer">Calcit Viewer (worktools/cercis-apps)</a>
+- 平台管理控制台（`web/`）：<a href="https://viewer.calcit-lang.org/?repo=worktools/cercis-apps&path=web/calcit.cirru" target="_blank" rel="noopener noreferrer">Calcit Viewer (web)</a>
+- 全栈笔记示例（`examples/calcit-fullstack-notes/`）：<a href="https://viewer.calcit-lang.org/?repo=worktools/cercis-apps&path=examples/calcit-fullstack-notes/calcit.cirru" target="_blank" rel="noopener noreferrer">Calcit Viewer (calcit-fullstack-notes)</a>
+- 剪贴板示例（`examples/copyboard/`）：<a href="https://viewer.calcit-lang.org/?repo=worktools/cercis-apps&path=examples/copyboard/calcit.cirru" target="_blank" rel="noopener noreferrer">Calcit Viewer (copyboard)</a>
 
 ## 核心特性
 

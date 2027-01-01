@@ -62,13 +62,12 @@
             :logout
             :noop
           :schema $ quote EnumDef
-        'initial-store $ %{} 'CodeEntry $ :code
-          quote $ defn initial-store ()
-            fn-type $ Fn $ -> CopyboardStore
+        'initial-store $ %{} 'CodeEntry
+          :code $ quote $ defn initial-store ()
             CopyboardStore :snippets ([]) :draft-text | :filter-query | :filter-tab |all :status "|正在加载剪贴板..." :auth-token | :auth-user | :auth-role | :auth-mode |login :auth-username | :auth-email | :auth-password | :auth-error | :auth-checking true
-        'json->snippet $ %{} 'CodeEntry $ :code
-          quote $ defn json->snippet (doc)
-            fn-type $ Fn JsonValue $ -> (Option SnippetItem)
+          :schema $ quote $ Fn (-> CopyboardStore)
+        'json->snippet $ %{} 'CodeEntry
+          :code $ quote $ defn json->snippet (doc)
             match doc
               (:object m)
                 match (.get m |id)
@@ -79,36 +78,37 @@
                       _ None
                   (:none) None
               _ None
-        'json-bool-or $ %{} 'CodeEntry $ :code
-          quote $ defn json-bool-or (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String Bool $ -> Bool
+          :schema $ quote $ Fn JsonValue
+            -> $ Option SnippetItem
+        'json-bool-or $ %{} 'CodeEntry
+          :code $ quote $ defn json-bool-or (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:bool b) b
                   _ fallback
               (:none) fallback
-        'json-num-or $ %{} 'CodeEntry $ :code
-          quote $ defn json-num-or (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String Number $ -> Number
+          :schema $ quote $ Fn (Map String JsonValue) String Bool (-> Bool)
+        'json-num-or $ %{} 'CodeEntry
+          :code $ quote $ defn json-num-or (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:number n) n
                   _ fallback
               (:none) fallback
-        'json-str-or $ %{} 'CodeEntry $ :code
-          quote $ defn json-str-or (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String String $ -> String
+          :schema $ quote $ Fn (Map String JsonValue) String Number (-> Number)
+        'json-str-or $ %{} 'CodeEntry
+          :code $ quote $ defn json-str-or (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:string s) s
                   _ fallback
               (:none) fallback
-        'snippet->json $ %{} 'CodeEntry $ :code
-          quote $ defn snippet->json (item)
-            fn-type $ Fn SnippetItem $ -> JsonValue
+          :schema $ quote $ Fn (Map String JsonValue) String String (-> String)
+        'snippet->json $ %{} 'CodeEntry
+          :code $ quote $ defn snippet->json (item)
             JsonValue :object $ {}
               |id $ JsonValue :number $ :id item
               |owner $ JsonValue :string $ :owner item
@@ -120,14 +120,13 @@
               |file_url $ JsonValue :string $ :file-url item
               |pinned $ JsonValue :bool $ :pinned item
               |created_at_ms $ JsonValue :number $ :created-at-ms item
+          :schema $ quote $ Fn SnippetItem (-> JsonValue)
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.schema
     'app.wasi $ %{} 'FileEntry
       :defs $ {}
-        'decode-row $ %{} 'CodeEntry $ :code
-          quote $ defn decode-row (row)
-            fn-type $ Fn (Map String UnidValue)
-              -> $ Option SnippetItem
+        'decode-row $ %{} 'CodeEntry
+          :code $ quote $ defn decode-row (row)
             match (row-safe-int row |id)
               (:ok id-num)
                 let
@@ -160,12 +159,10 @@
                       (:err _e) 0
                   Some $ SnippetItem :id id-num :owner owner :kind kind :content content :file-name file-name :mime-type mime-type :file-size file-size :file-url file-url :pinned pinned :created-at-ms created-at-ms
               (:err _e) None
-        'decode-rows-loop $ %{} 'CodeEntry $ :code
-          quote $ defn decode-rows-loop (rows idx total acc)
-            fn-type $ Fn
-              List $ Map String UnidValue
-              , Number Number (List SnippetItem)
-                -> $ Result (List SnippetItem) String
+          :schema $ quote $ Fn (Map String UnidValue)
+            -> $ Option SnippetItem
+        'decode-rows-loop $ %{} 'CodeEntry
+          :code $ quote $ defn decode-rows-loop (rows idx total acc)
             if (>= idx total) (Result :ok acc)
               match (.get rows idx)
                 (:none) (Result :ok acc)
@@ -175,11 +172,12 @@
                       recur rows (+ idx 1) total acc
                     (:some item)
                       recur rows (+ idx 1) total $ .append acc item
-        'delete-snippet $ %{} 'CodeEntry $ :code
-          quote $ defn delete-snippet (backend sid owner)
-            fn-type $ Fn UnidBackend Number String
-              -> $ Result Unit String
-              :features :io
+          :schema $ quote $ Fn
+            List $ Map String UnidValue
+            , Number Number (List SnippetItem)
+              -> $ Result (List SnippetItem) String
+        'delete-snippet $ %{} 'CodeEntry
+          :code $ quote $ defn delete-snippet (backend sid owner)
             let
                 q $ ->
                   query-request |snippets-delete "|delete snippets | filter id == $id && owner == $owner"
@@ -189,11 +187,11 @@
                 (:err err)
                   Result :err $ :message err
                 (:ok _resp) (Result :ok &unit)
-        'get-snippet-for-owner $ %{} 'CodeEntry $ :code
-          quote $ defn get-snippet-for-owner (backend sid owner)
-            fn-type $ Fn UnidBackend Number String
-              -> $ Result (Option SnippetItem) String
-              :features :io
+          :schema $ quote $ Fn UnidBackend Number String
+            -> $ Result Unit String
+            :features :io
+        'get-snippet-for-owner $ %{} 'CodeEntry
+          :code $ quote $ defn get-snippet-for-owner (backend sid owner)
             let
                 q $ ->
                   query-request |snippets-get "|from snippets | filter id == $id && owner == $owner"
@@ -208,9 +206,11 @@
                     (:none) (Result :ok None)
                     (:some row)
                       Result :ok $ decode-row row
-        'handle-patch-snippet $ %{} 'CodeEntry $ :code
-          quote $ defn handle-patch-snippet (backend req sid owner)
-            fn-type $ Fn UnidBackend HttpRequest Number String (-> HttpResponse) (:features :io)
+          :schema $ quote $ Fn UnidBackend Number String
+            -> $ Result (Option SnippetItem) String
+            :features :io
+        'handle-patch-snippet $ %{} 'CodeEntry
+          :code $ quote $ defn handle-patch-snippet (backend req sid owner)
             match (get-snippet-for-owner backend sid owner)
               (:err msg)
                 json-response 500 $ JsonValue :object $ {}
@@ -251,9 +251,9 @@
                               {}
                                 |ok $ JsonValue :bool false
                                 |error $ JsonValue :string "|expected JSON object"
-        'handle-post-snippet $ %{} 'CodeEntry $ :code
-          quote $ defn handle-post-snippet (backend req owner)
-            fn-type $ Fn UnidBackend HttpRequest String (-> HttpResponse) (:features :io)
+          :schema $ quote $ Fn UnidBackend HttpRequest Number String (-> HttpResponse) (:features :io)
+        'handle-post-snippet $ %{} 'CodeEntry
+          :code $ quote $ defn handle-post-snippet (backend req owner)
             let
                 raw-body $ match (:body req)
                   (:text s) s
@@ -297,11 +297,9 @@
                       {}
                         |ok $ JsonValue :bool false
                         |error $ JsonValue :string "|expected JSON object"
-        'handle-request $ %{} 'CodeEntry $ :code
-          quote $ defn handle-request (req)
-            fn-type $ Fn HttpRequest
-              -> $ Result HttpResponse String
-              :features :env :io
+          :schema $ quote $ Fn UnidBackend HttpRequest String (-> HttpResponse) (:features :io)
+        'handle-request $ %{} 'CodeEntry
+          :code $ quote $ defn handle-request (req)
             let
                 env-name $ .unwrap-or (get-env |CERCIS_ENV) |local
                 rev-name $ .unwrap-or (get-env |CERCIS_REVISION) |r0
@@ -360,12 +358,12 @@
                     json-response 404 $ JsonValue :object $ {}
                       |ok $ JsonValue :bool false
                       |error $ JsonValue :string $ str "|unknown route: " path
-        'insert-snippet $ %{} 'CodeEntry $ :code
-          quote $ defn insert-snippet
+          :schema $ quote $ Fn HttpRequest
+            -> $ Result HttpResponse String
+            :features :env :io
+        'insert-snippet $ %{} 'CodeEntry
+          :code $ quote $ defn insert-snippet
             backend owner kind content file-name mime-type file-size file-url pinned created-at-ms
-            fn-type $ Fn UnidBackend String String String String String Number String Bool Number
-              -> $ Result SnippetItem String
-              :features :io
             match (next-id-from-table backend |snippets-next-id |snippets)
               (:err err)
                 Result :err $ :message err
@@ -388,17 +386,17 @@
                       Result :err $ :message err
                     (:ok _resp)
                       Result :ok $ SnippetItem :id sid :owner owner :kind kind :content content :file-name file-name :mime-type mime-type :file-size file-size :file-url file-url :pinned pinned :created-at-ms created-at-ms
-        'json-response $ %{} 'CodeEntry $ :code
-          quote $ defn json-response (status doc)
-            fn-type $ Fn Number JsonValue $ -> HttpResponse
+          :schema $ quote $ Fn UnidBackend String String String String String Number String Bool Number
+            -> $ Result SnippetItem String
+            :features :io
+        'json-response $ %{} 'CodeEntry
+          :code $ quote $ defn json-response (status doc)
             HttpResponse :status status :headers
               [] $ HttpHeader :name |content-type :value "|application/json; charset=utf-8"
               , :body $ HttpBody :text $ json:stringify doc
-        'list-snippets $ %{} 'CodeEntry $ :code
-          quote $ defn list-snippets (backend owner)
-            fn-type $ Fn UnidBackend String
-              -> $ Result (List SnippetItem) String
-              :features :io
+          :schema $ quote $ Fn Number JsonValue (-> HttpResponse)
+        'list-snippets $ %{} 'CodeEntry
+          :code $ quote $ defn list-snippets (backend owner)
             let
                 q $ with-param (query-request |snippets-list "|from snippets | filter owner == $owner\nsort -id") |owner $ unid-text owner
               match (execute-backend backend q)
@@ -408,9 +406,11 @@
                   decode-rows-loop (:rows resp) 0
                     .len $ :rows resp
                     []
-        'parse-snippet-id-path $ %{} 'CodeEntry $ :code
-          quote $ defn parse-snippet-id-path (path)
-            fn-type $ Fn String $ -> (Option Number)
+          :schema $ quote $ Fn UnidBackend String
+            -> $ Result (List SnippetItem) String
+            :features :io
+        'parse-snippet-id-path $ %{} 'CodeEntry
+          :code $ quote $ defn parse-snippet-id-path (path)
             if (.starts-with? path |/api/snippets/)
               let
                   raw $ .strip-prefix path |/api/snippets/
@@ -420,9 +420,10 @@
                     (:ok n) (Some n)
                     (:err _msg) None
               , None
-        'read-req-header $ %{} 'CodeEntry $ :code
-          quote $ defn read-req-header (headers idx total target)
-            fn-type $ Fn (List HttpHeader) Number Number String $ -> String
+          :schema $ quote $ Fn String
+            -> $ Option Number
+        'read-req-header $ %{} 'CodeEntry
+          :code $ quote $ defn read-req-header (headers idx total target)
             if (>= idx total) | $ match (.get headers idx)
               (:none) |
               (:some h)
@@ -430,15 +431,12 @@
                   = (:name h) target
                   :value h
                   recur headers (+ idx 1) total target
-        'reload! $ %{} 'CodeEntry $ :code
-          quote $ defn reload! ()
-            fn-type $ Fn $ -> Unit
-            do &unit
-        'update-snippet $ %{} 'CodeEntry $ :code
-          quote $ defn update-snippet (backend cur new-content new-pinned)
-            fn-type $ Fn UnidBackend SnippetItem String Bool
-              -> $ Result SnippetItem String
-              :features :io
+          :schema $ quote $ Fn (List HttpHeader) Number Number String (-> String)
+        'reload! $ %{} 'CodeEntry
+          :code $ quote $ defn reload! () &unit
+          :schema $ quote $ Fn (-> Unit)
+        'update-snippet $ %{} 'CodeEntry
+          :code $ quote $ defn update-snippet (backend cur new-content new-pinned)
             let
                 q $ ->
                   query-request |snippets-update "|update snippets | filter id == $id && owner == $owner | set {content = $content, pinned = $pinned}\nreturning"
@@ -451,6 +449,9 @@
                   Result :err $ :message err
                 (:ok _resp)
                   Result :ok $ SnippetItem :id (:id cur) :owner (:owner cur) :kind (:kind cur) :content new-content :file-name (:file-name cur) :mime-type (:mime-type cur) :file-size (:file-size cur) :file-url (:file-url cur) :pinned new-pinned :created-at-ms $ :created-at-ms cur
+          :schema $ quote $ Fn UnidBackend SnippetItem String Bool
+            -> $ Result SnippetItem String
+            :features :io
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.wasi $ :require
           app.schema :refer $ SnippetItem json-bool-or json-num-or json-str-or snippet->json
@@ -463,17 +464,14 @@
         '*store $ %{} 'CodeEntry
           :code $ quote $ defref *store (initial-store)
           :schema $ quote $ Ref CopyboardStore
-        'auth-headers $ %{} 'CodeEntry $ :code
-          quote $ defn auth-headers (token)
-            fn-type $ Fn String $ -> (List ajax/AjaxHeader)
+        'auth-headers $ %{} 'CodeEntry
+          :code $ quote $ defn auth-headers (token)
             if (.empty? token) ([])
               [] $ ajax/AjaxHeader :name |Authorization :value $ str "|Bearer " token
-        'check-session! $ %{} 'CodeEntry $ :code
-          quote $ defn check-session! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn String
+            -> $ List ajax/AjaxHeader
+        'check-session! $ %{} 'CodeEntry
+          :code $ quote $ defn check-session! (on-done!)
             match (browser/storage-get |cercis_app_token)
               (:none)
                 do
@@ -485,7 +483,6 @@
                     reset! *store $ assoc @*store :auth-checking false
                     on-done!
                   ajax/request-json! (shared/HttpMethod :get) |/_cercis/auth/me (auth-headers tok) None $ fn (res)
-                    fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                     match res
                       (:err _err) (clear-auth! "|请先登录" on-done!)
                       (:ok doc)
@@ -496,19 +493,21 @@
                             do
                               reset! *store $ -> @*store (assoc :auth-token tok) (assoc :auth-user uname) (assoc :auth-role role) (assoc :auth-checking false) (assoc :auth-error |)
                               fetch-snippets! on-done!
-        'clear-auth! $ %{} 'CodeEntry $ :code
-          quote $ defn clear-auth! (msg on-done!)
-            fn-type $ Fn String
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
-            browser/storage-remove! |cercis_app_token
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'clear-auth! $ %{} 'CodeEntry
+          :code $ quote $ defn clear-auth! (msg on-done!) (browser/storage-remove! |cercis_app_token)
             reset! *store $ -> @*store (assoc :auth-token |) (assoc :auth-user |) (assoc :auth-role |) (assoc :auth-checking false) (assoc :auth-error msg)
               assoc :snippets $ []
             on-done!
+          :schema $ quote $ Fn String
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
         'comp-auth-gate $ %{} 'CodeEntry
           :code $ quote $ defn comp-auth-gate (store)
-            fn-type $ Fn CopyboardStore (-> Element) (:features :io :js-ffi :state)
             let
                 is-reg $ = (:auth-mode store) |register
                 err-msg $ :auth-error store
@@ -527,28 +526,16 @@
                     input $ {} (:placeholder "|用户名")
                       :value $ :auth-username store
                       :on-input $ fn (e d!)
-                        fn-type $ Fn RespoEvent
-                          Fn UiOp (-> Unit) (:features :io :state)
-                          -> Unit
-                          :features :io :js-ffi :state
                         d! $ UiOp :set-auth-username $ read-event-value e
                     if is-reg
                       input $ {} (:placeholder "|邮箱（可选）")
                         :value $ :auth-email store
                         :on-input $ fn (e d!)
-                          fn-type $ Fn RespoEvent
-                            Fn UiOp (-> Unit) (:features :io :state)
-                            -> Unit
-                            :features :io :js-ffi :state
                           d! $ UiOp :set-auth-email $ read-event-value e
                       div $ {}
                     input $ {} (:placeholder "|密码（至少 8 位）") (:type |password)
                       :value $ :auth-password store
                       :on-input $ fn (e d!)
-                        fn-type $ Fn RespoEvent
-                          Fn UiOp (-> Unit) (:features :io :state)
-                          -> Unit
-                          :features :io :js-ffi :state
                         d! $ UiOp :set-auth-password $ read-event-value e
                     if (.empty? err-msg)
                       div $ {}
@@ -620,10 +607,6 @@
                       textarea $ {} (:placeholder "|粘贴或输入文本内容...（也可以直接 Ctrl/Cmd+V 粘贴截图或文件自动上传到对象存储）")
                         :value $ :draft-text store
                         :on-input $ fn (e d!)
-                          fn-type $ Fn RespoEvent
-                            Fn UiOp (-> Unit) (:features :io :state)
-                            -> Unit
-                            :features :io :js-ffi :state
                           d! $ UiOp :set-draft $ read-event-value e
                       div
                         {} (:class-name |between)
@@ -646,10 +629,6 @@
                         :value $ :filter-query store
                         :style $ {} (:flex |1) (:min-width |200px)
                         :on-input $ fn (e d!)
-                          fn-type $ Fn RespoEvent
-                            Fn UiOp (-> Unit) (:features :io :state)
-                            -> Unit
-                            :features :io :js-ffi :state
                           d! $ UiOp :set-filter-query $ read-event-value e
                       comp-tab-btn cur-tab |all "|全部"
                       comp-tab-btn cur-tab |text "|文本"
@@ -667,9 +646,8 @@
                             str $ :id item
                             comp-snippet-card item
           :schema $ quote $ Fn CopyboardStore (-> Component) (:features :io :js-ffi :state)
-        'comp-snippet-card $ %{} 'CodeEntry $ :code
-          quote $ defn comp-snippet-card (item)
-            fn-type $ Fn SnippetItem (-> Element) (:features :io :js-ffi :state)
+        'comp-snippet-card $ %{} 'CodeEntry
+          :code $ quote $ defn comp-snippet-card (item)
             let
                 kind $ :kind item
                 is-img $ = kind |image
@@ -748,9 +726,9 @@
                   true $ div
                     {} $ :class-name |clip-text
                     <> $ :content item
-        'comp-tab-btn $ %{} 'CodeEntry $ :code
-          quote $ defn comp-tab-btn (cur-tab tab-id label)
-            fn-type $ Fn String String String (-> Element) (:features :io :js-ffi :state)
+          :schema $ quote $ Fn SnippetItem (-> Element) (:features :io :js-ffi :state)
+        'comp-tab-btn $ %{} 'CodeEntry
+          :code $ quote $ defn comp-tab-btn (cur-tab tab-id label)
             let
                 active $ = cur-tab tab-id
               button
@@ -760,16 +738,12 @@
                     :color $ if active |#ffffff |#0f172a
                   :on-click $ on-op $ UiOp :set-filter-tab tab-id
                 <> label
-        'fetch-snippets! $ %{} 'CodeEntry $ :code
-          quote $ defn fetch-snippets! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn String String String (-> Element) (:features :io :js-ffi :state)
+        'fetch-snippets! $ %{} 'CodeEntry
+          :code $ quote $ defn fetch-snippets! (on-done!)
             let
                 tok $ :auth-token @*store
               ajax/request-json! (shared/HttpMethod :get) |/api/snippets (auth-headers tok) None $ fn (res)
-                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                 match res
                   (:err err)
                     if
@@ -808,9 +782,12 @@
                                 , "| 条记录"
                         _ &unit
                       on-done!
-        'format-size $ %{} 'CodeEntry $ :code
-          quote $ defn format-size (bytes)
-            fn-type $ Fn Number $ -> String
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'format-size $ %{} 'CodeEntry
+          :code $ quote $ defn format-size (bytes)
             cond
                 <= bytes 0
                 , |
@@ -822,14 +799,12 @@
               true $ str
                 floor $ / bytes 1048576
                 , "| MB"
-        'main! $ %{} 'CodeEntry $ :code
-          quote $ defn main! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-            render-app!
-            check-session! render-app!
-        'matches-filter? $ %{} 'CodeEntry $ :code
-          quote $ defn matches-filter? (item query tab)
-            fn-type $ Fn SnippetItem String String $ -> Bool
+          :schema $ quote $ Fn Number (-> String)
+        'main! $ %{} 'CodeEntry
+          :code $ quote $ defn main! () (render-app!) (check-session! render-app!)
+          :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
+        'matches-filter? $ %{} 'CodeEntry
+          :code $ quote $ defn matches-filter? (item query tab)
             let
                 tab-ok $ cond
                     = tab |text
@@ -845,38 +820,32 @@
                   .includes? (:content item) q
                   .includes? (:file-name item) q
               and tab-ok q-ok
-        'mount-target $ %{} 'CodeEntry $ :code
-          quote $ defn mount-target ()
-            fn-type $ Fn (-> DomElement) (:features :js-ffi)
+          :schema $ quote $ Fn SnippetItem String String (-> Bool)
+        'mount-target $ %{} 'CodeEntry
+          :code $ quote $ defn mount-target ()
             match (query-selector |#app)
               (:some el) el
               (:none) (raise "|Missing #app mount target")
-        'on-op $ %{} 'CodeEntry $ :code
-          quote $ defn on-op (op)
-            fn-type $ Fn UiOp $ ->
-              Fn RespoEvent
-                Fn UiOp (-> Unit) (:features :io :state)
-                -> Unit
-                :features :io :state
-            fn (_e d!)
-              fn-type $ Fn RespoEvent
-                Fn UiOp (-> Unit) (:features :io :state)
-                -> Unit
-                :features :io :state
-              d! op
-        'order-pinned-first $ %{} 'CodeEntry $ :code
-          quote $ defn order-pinned-first (items)
-            fn-type $ Fn (List SnippetItem)
-              -> $ List SnippetItem
+          :schema $ quote $ Fn (-> DomElement) (:features :js-ffi)
+        'on-op $ %{} 'CodeEntry
+          :code $ quote $ defn on-op (op)
+            fn (_e d!) (d! op)
+          :schema $ quote $ Fn UiOp
+            -> $ Fn RespoEvent
+              Fn UiOp (-> Unit) (:features :io :state)
+              -> Unit
+              :features :io :state
+        'order-pinned-first $ %{} 'CodeEntry
+          :code $ quote $ defn order-pinned-first (items)
             let
                 pinned $ .filter items $ fn (x) (:pinned x)
                 unpinned $ .filter items $ fn (x)
                   not $ :pinned x
               .concat pinned unpinned
-        'parse-snippets-list $ %{} 'CodeEntry $ :code
-          quote $ defn parse-snippets-list (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List SnippetItem)
-              -> $ List SnippetItem
+          :schema $ quote $ Fn (List SnippetItem)
+            -> $ List SnippetItem
+        'parse-snippets-list $ %{} 'CodeEntry
+          :code $ quote $ defn parse-snippets-list (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -885,18 +854,19 @@
                     recur arr (+ idx 1) total $ .append acc item
                   (:none)
                     recur arr (+ idx 1) total acc
-        'read-event-value $ %{} 'CodeEntry $ :code
-          quote $ defn read-event-value (e)
-            fn-type $ Fn RespoEvent (-> String) (:features :js-ffi)
+          :schema $ quote $ Fn (List JsonValue) Number Number (List SnippetItem)
+            -> $ List SnippetItem
+        'read-event-value $ %{} 'CodeEntry
+          :code $ quote $ defn read-event-value (e)
             let
                 dom-ev $ :event e
               match
                 js-nullish->option $ dom-ev :target
                 (:none) |
                 (:some target) (target :value)
-        'read-json-str $ %{} 'CodeEntry $ :code
-          quote $ defn read-json-str (doc key)
-            fn-type $ Fn JsonValue String $ -> String
+          :schema $ quote $ Fn RespoEvent (-> String) (:features :js-ffi)
+        'read-json-str $ %{} 'CodeEntry
+          :code $ quote $ defn read-json-str (doc key)
             match doc
               (:object m)
                 match (.get m key)
@@ -906,30 +876,26 @@
                       _ |
                   (:none) |
               _ |
-        'read-user-field $ %{} 'CodeEntry $ :code
-          quote $ defn read-user-field (doc key)
-            fn-type $ Fn JsonValue String $ -> String
+          :schema $ quote $ Fn JsonValue String (-> String)
+        'read-user-field $ %{} 'CodeEntry
+          :code $ quote $ defn read-user-field (doc key)
             match doc
               (:object m)
                 match (.get m |user)
                   (:some u) (read-json-str u key)
                   (:none) |
               _ |
-        'refresh! $ %{} 'CodeEntry $ :code
-          quote $ defn refresh! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-            fetch-snippets! render-app!
-        'reload! $ %{} 'CodeEntry $ :code
-          quote $ defn reload! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-            clear-cache!
-            render-app!
+          :schema $ quote $ Fn JsonValue String (-> String)
+        'refresh! $ %{} 'CodeEntry
+          :code $ quote $ defn refresh! () (fetch-snippets! render-app!)
+          :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
+        'reload! $ %{} 'CodeEntry
+          :code $ quote $ defn reload! () (clear-cache!) (render-app!)
+          :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
         'render-app! $ %{} 'CodeEntry
           :code $ quote $ defn render-app! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
             render! (mount-target) (comp-root @*store)
               fn (op)
-                fn-type $ Fn UiOp (-> Unit) (:features :io :js-ffi :state)
                 match op
                   (:create-text) (submit-create-text! render-app!)
                   (:toggle-pin item) (submit-toggle-pin! item render-app!)
@@ -964,12 +930,8 @@
                     reset! *store next
                     render-app!
           :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
-        'submit-auth! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-auth! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+        'submit-auth! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-auth! (on-done!)
             let
                 st @*store
                 mode $ :auth-mode st
@@ -998,7 +960,6 @@
                     reset! *store $ assoc @*store :auth-error |
                     on-done!
                     ajax/post-json! endpoint payload $ fn (res)
-                      fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                       match res
                         (:err err)
                           do
@@ -1016,12 +977,12 @@
                               do (browser/storage-set! |cercis_app_token tok)
                                 reset! *store $ -> @*store (assoc :auth-token tok) (assoc :auth-user u) (assoc :auth-role role) (assoc :auth-password |) (assoc :auth-checking false) (assoc :auth-error |)
                                 fetch-snippets! on-done!
-        'submit-create-text! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-create-text! (on-refresh!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'submit-create-text! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-create-text! (on-refresh!)
             let
                 st @*store
                 tok $ :auth-token st
@@ -1032,7 +993,6 @@
                     |content $ JsonValue :string content
                 ajax/request-json! (shared/HttpMethod :post) |/api/snippets (auth-headers tok) (Some payload)
                   fn (res)
-                    fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                     match res
                       (:err err)
                         if
@@ -1045,16 +1005,15 @@
                         do
                           reset! *store $ assoc @*store :draft-text |
                           fetch-snippets! on-refresh!
-        'submit-delete-snippet! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-delete-snippet! (sid on-refresh!)
-            fn-type $ Fn Number
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'submit-delete-snippet! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-delete-snippet! (sid on-refresh!)
             let
                 tok $ :auth-token @*store
               ajax/request-json! (shared/HttpMethod :delete) (str |/api/snippets/ sid) (auth-headers tok) None $ fn (res)
-                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                 match res
                   (:err err)
                     if
@@ -1064,23 +1023,21 @@
                         reset! *store $ assoc @*store :status $ str "|删除失败：" (:message err)
                         on-refresh!
                   (:ok _doc) (fetch-snippets! on-refresh!)
-        'submit-logout! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-logout! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn Number
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'submit-logout! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-logout! (on-done!)
             let
                 tok $ :auth-token @*store
-              ajax/request-json! (shared/HttpMethod :post) |/_cercis/auth/logout (auth-headers tok) None $ fn (_res)
-                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
-                clear-auth! | on-done!
-        'submit-toggle-pin! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-toggle-pin! (item on-refresh!)
-            fn-type $ Fn SnippetItem
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+              ajax/request-json! (shared/HttpMethod :post) |/_cercis/auth/logout (auth-headers tok) None $ fn (_res) (clear-auth! | on-done!)
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'submit-toggle-pin! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-toggle-pin! (item on-refresh!)
             let
                 tok $ :auth-token @*store
                 payload $ JsonValue :object $ {}
@@ -1091,7 +1048,6 @@
                 auth-headers tok
                 Some payload
                 fn (res)
-                  fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                   match res
                     (:err err)
                       if
@@ -1101,6 +1057,10 @@
                           reset! *store $ assoc @*store :status $ str "|置顶失败：" (:message err)
                           on-refresh!
                     (:ok _doc) (fetch-snippets! on-refresh!)
+          :schema $ quote $ Fn SnippetItem
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.web $ :require
           app.schema :refer $ CopyboardStore SnippetItem UiOp initial-store json->snippet

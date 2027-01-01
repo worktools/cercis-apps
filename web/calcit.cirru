@@ -16,12 +16,8 @@
         '*store $ %{} 'CodeEntry
           :code $ quote $ defref *store (initial-store)
           :schema $ quote $ Ref ConsoleStore
-        'approve-cli-code! $ %{} 'CodeEntry $ :code
-          quote $ defn approve-cli-code! (user-code on-done!)
-            fn-type $ Fn String
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+        'approve-cli-code! $ %{} 'CodeEntry
+          :code $ quote $ defn approve-cli-code! (user-code on-done!)
             ajax/post-json! |/api/v1/auth/cli-device/approve
               JsonValue :object $ {} $ |user_code (JsonValue :string user-code)
               fn (res)
@@ -46,12 +42,12 @@
                               location-replace! cb
                               on-done!
                         _ $ on-done!
-        'bootstrap! $ %{} 'CodeEntry $ :code
-          quote $ defn bootstrap! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn String
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'bootstrap! $ %{} 'CodeEntry
+          :code $ quote $ defn bootstrap! (on-done!)
             load-cli-prompt! $ fn () $ ajax/get-json! |/api/v1/auth/me
               fn (res)
                 match res
@@ -80,9 +76,12 @@
                       _ $ do
                         reset! *store $ assoc @*store :bootstrapping? false
                         on-done!
-        'comp-app-row $ %{} 'CodeEntry $ :code
-          quote $ defn comp-app-row (item selected?)
-            fn-type $ Fn AppSummary Bool $ -> Element
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'comp-app-row $ %{} 'CodeEntry
+          :code $ quote $ defn comp-app-row (item selected?)
             let
                 auth-on? $ = (:auth-mode item) |cercis_users
               div
@@ -124,9 +123,9 @@
                         :class-name $ if selected? |primary |
                         :on-click $ on-op $ ConsoleOp :select-app (:slug item)
                       <> $ if selected? "|当前查看" "|查看快照与报错"
-        'comp-auth-card $ %{} 'CodeEntry $ :code
-          quote $ defn comp-auth-card (store)
-            fn-type $ Fn ConsoleStore (-> Element) (:features :js-ffi)
+          :schema $ quote $ Fn AppSummary Bool (-> Element) (:features :io)
+        'comp-auth-card $ %{} 'CodeEntry
+          :code $ quote $ defn comp-auth-card (store)
             let
                 reg? $ or (:bootstrap-needed? store) (:register-mode? store)
               div
@@ -142,28 +141,16 @@
                   input $ {} (:placeholder "|用户名 (如 admin)")
                     :value $ :username-draft store
                     :on-input $ fn (e d!)
-                      fn-type $ Fn RespoEvent
-                        Fn ConsoleOp (-> Unit) (:features :io :state)
-                        -> Unit
-                        :features :io :js-ffi :state
                       d! $ ConsoleOp :set-username $ read-event-value e
                   if reg?
                     input $ {} (:placeholder "|邮箱 (如 admin@example.com)")
                       :value $ :email-draft store
                       :on-input $ fn (e d!)
-                        fn-type $ Fn RespoEvent
-                          Fn ConsoleOp (-> Unit) (:features :io :state)
-                          -> Unit
-                          :features :io :js-ffi :state
                         d! $ ConsoleOp :set-email $ read-event-value e
                     span $ {}
                   input $ {} (:type |password) (:placeholder "|密码 (至少 8 位)")
                     :value $ :password-draft store
                     :on-input $ fn (e d!)
-                      fn-type $ Fn RespoEvent
-                        Fn ConsoleOp (-> Unit) (:features :io :state)
-                        -> Unit
-                        :features :io :js-ffi :state
                       d! $ ConsoleOp :set-password $ read-event-value e
                   div
                     {} $ :class-name |row
@@ -177,9 +164,9 @@
                         {} $ :on-click $ on-op (ConsoleOp :toggle-register)
                         <> $ if reg? "|已有账号？切换登录" "|切换注册"
                       span $ {}
-        'comp-cli-auth-banner $ %{} 'CodeEntry $ :code
-          quote $ defn comp-cli-auth-banner (prompt logged-in?)
-            fn-type $ Fn CliAuthPrompt Bool $ -> Element
+          :schema $ quote $ Fn ConsoleStore (-> Element) (:features :io :js-ffi)
+        'comp-cli-auth-banner $ %{} 'CodeEntry
+          :code $ quote $ defn comp-cli-auth-banner (prompt logged-in?)
             div
               {} $ :class-name "|card cli-auth-card"
               div
@@ -204,9 +191,9 @@
                   span
                     {} $ :class-name |badge
                     <> "|请先在下方登录账号，随后点击确认授权"
-        'comp-dashboard $ %{} 'CodeEntry $ :code
-          quote $ defn comp-dashboard (store)
-            fn-type $ Fn ConsoleStore $ -> Element
+          :schema $ quote $ Fn CliAuthPrompt Bool (-> Element) (:features :io)
+        'comp-dashboard $ %{} 'CodeEntry
+          :code $ quote $ defn comp-dashboard (store)
             let
                 sel-opt $ :selected-slug store
                 notice $ :notice store
@@ -319,9 +306,9 @@
                                       , "| ("
                                         str $ :duration-ms l
                                         , "|ms)"
-        'comp-db-section $ %{} 'CodeEntry $ :code
-          quote $ defn comp-db-section (slug store)
-            fn-type $ Fn String ConsoleStore $ -> Element
+          :schema $ quote $ Fn ConsoleStore (-> Element) (:features :io)
+        'comp-db-section $ %{} 'CodeEntry
+          :code $ quote $ defn comp-db-section (slug store)
             div
               {} $ :style $ {} (:margin-top |14px) (:padding-top |12px) (:border-top "|1px solid #e2e8f0")
               div
@@ -380,9 +367,9 @@
                             {} $ :on-click $ on-op
                               ConsoleOp :restore-db-snapshot slug $ :name s
                             <> "|一键恢复"
-        'comp-rev-row $ %{} 'CodeEntry $ :code
-          quote $ defn comp-rev-row (slug r)
-            fn-type $ Fn String RevSummary $ -> Element
+          :schema $ quote $ Fn String ConsoleStore (-> Element) (:features :io)
+        'comp-rev-row $ %{} 'CodeEntry
+          :code $ quote $ defn comp-rev-row (slug r)
             let
                 is-active $ = (:status r) |active
               div
@@ -429,6 +416,7 @@
                         :style $ {} (:padding "|4px 10px") (:font-size |12px) (:color |#b91c1c)
                         :on-click $ on-op $ ConsoleOp :delete-rev slug (:seq r)
                       <> "|删预览"
+          :schema $ quote $ Fn String RevSummary (-> Element) (:features :io)
         'comp-root $ %{} 'CodeEntry
           :code $ quote $ defcomp comp-root (store on-refresh!)
             let
@@ -485,9 +473,8 @@
             Fn (-> Unit) (:features :io :js-ffi :state)
             -> Component
             :features :io :js-ffi :state
-        'extract-cli-code-from-hash $ %{} 'CodeEntry $ :code
-          quote $ defn extract-cli-code-from-hash (hash-str)
-            fn-type $ Fn String $ -> (Option String)
+        'extract-cli-code-from-hash $ %{} 'CodeEntry
+          :code $ quote $ defn extract-cli-code-from-hash (hash-str)
             let
                 marker |code=
               if (.includes? hash-str marker)
@@ -503,15 +490,12 @@
                           clean $ .trim first-seg
                         if (.empty? clean) None $ Some clean
                 , None
-        'load-app-detail! $ %{} 'CodeEntry $ :code
-          quote $ defn load-app-detail! (slug on-done!)
-            fn-type $ Fn String
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn String
+            -> $ Option String
+        'load-app-detail! $ %{} 'CodeEntry
+          :code $ quote $ defn load-app-detail! (slug on-done!)
             ajax/get-json! (str |/api/v1/apps/ slug)
               fn (res)
-                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                 match res
                   (:err _e) (on-done!)
                   (:ok doc)
@@ -532,7 +516,6 @@
                         _ &unit
                       ajax/get-json! (str |/api/v1/apps/ slug |/db/tables)
                         fn (tres)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           match tres
                             (:ok tdoc)
                               match tdoc
@@ -551,7 +534,6 @@
                             (:err _te) &unit
                       ajax/get-json! (str |/api/v1/apps/ slug |/db/snapshots)
                         fn (sres)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           match sres
                             (:ok sdoc)
                               match sdoc
@@ -570,7 +552,6 @@
                             (:err _se) &unit
                       ajax/get-json! (str |/api/v1/apps/ slug |/auth-users)
                         fn (ures)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           match ures
                             (:ok udoc)
                               match udoc
@@ -588,54 +569,50 @@
                             (:err _ue) &unit
                       ajax/get-json! (str |/api/v1/apps/ slug |/errors?limit=15)
                         fn (eres)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
-                          do
-                            match eres
-                              (:ok edoc)
-                                match edoc
-                                  (:object em)
-                                    let
-                                        errs $ match (.get em |errors)
-                                          (:some ev)
-                                            match ev
-                                              (:array earr)
-                                                parse-errors-loop earr 0 (.len earr) ([])
-                                              _ $ []
-                                          (:none) ([])
-                                      reset! *store $ assoc @*store :errors errs
-                                  _ &unit
-                              (:err _ee) &unit
-                            ajax/get-json! (str |/api/v1/apps/ slug |/logs?limit=20)
-                              fn (lres)
-                                fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
-                                do
-                                  match lres
-                                    (:ok ldoc)
-                                      match ldoc
-                                        (:object lm)
-                                          let
-                                              logs $ match (.get lm |logs)
-                                                (:some lv)
-                                                  match lv
-                                                    (:array arr)
-                                                      parse-logs-loop arr 0 (.len arr) ([])
-                                                    _ $ []
-                                                (:none) ([])
-                                            reset! *store $ assoc @*store :logs logs
-                                        _ &unit
-                                    (:err _le) &unit
-                                  on-done!
-        'load-apps! $ %{} 'CodeEntry $ :code
-          quote $ defn load-apps! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+                          match eres
+                            (:ok edoc)
+                              match edoc
+                                (:object em)
+                                  let
+                                      errs $ match (.get em |errors)
+                                        (:some ev)
+                                          match ev
+                                            (:array earr)
+                                              parse-errors-loop earr 0 (.len earr) ([])
+                                            _ $ []
+                                        (:none) ([])
+                                    reset! *store $ assoc @*store :errors errs
+                                _ &unit
+                            (:err _ee) &unit
+                          ajax/get-json! (str |/api/v1/apps/ slug |/logs?limit=20)
+                            fn (lres)
+                              match lres
+                                (:ok ldoc)
+                                  match ldoc
+                                    (:object lm)
+                                      let
+                                          logs $ match (.get lm |logs)
+                                            (:some lv)
+                                              match lv
+                                                (:array arr)
+                                                  parse-logs-loop arr 0 (.len arr) ([])
+                                                _ $ []
+                                            (:none) ([])
+                                        reset! *store $ assoc @*store :logs logs
+                                    _ &unit
+                                (:err _le) &unit
+                              on-done!
+          :schema $ quote $ Fn String
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'load-apps! $ %{} 'CodeEntry
+          :code $ quote $ defn load-apps! (on-done!)
             ajax/get-json! |/api/v1/apps $ fn (res)
               match res
                 (:err _e) (on-done!)
                 (:ok doc)
-                  do $ match doc
+                  match doc
                     (:object m)
                       let
                           apps $ match (.get m |apps)
@@ -657,12 +634,12 @@
                           (:some slug) (load-app-detail! slug on-done!)
                           (:none) (on-done!)
                     _ $ on-done!
-        'load-cli-prompt! $ %{} 'CodeEntry $ :code
-          quote $ defn load-cli-prompt! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'load-cli-prompt! $ %{} 'CodeEntry
+          :code $ quote $ defn load-cli-prompt! (on-done!)
             let
                 hash-str $ :hash $ location-snapshot
               match (extract-cli-code-from-hash hash-str)
@@ -670,45 +647,39 @@
                 (:some code)
                   ajax/get-json! (str |/api/v1/auth/cli-device/ code)
                     fn (res)
-                      do
-                        match res
-                          (:ok doc)
-                            match doc
-                              (:object m)
-                                reset! *store $ assoc @*store :cli-prompt $ Some
-                                  CliAuthPrompt :user-code (jstr m |user_code code) :client-label (jstr m |client_label |cercis-cli) :status $ jstr m |status |pending
-                              _ &unit
-                          (:err err)
-                            reset! *store $ assoc @*store :notice $ str "|CLI 授权码查询失败: " (:message err)
-                        on-done!
-        'main! $ %{} 'CodeEntry $ :code
-          quote $ defn main! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-            render-app!
-            bootstrap! render-app!
-        'mount-target $ %{} 'CodeEntry $ :code
-          quote $ defn mount-target ()
-            fn-type $ Fn (-> DomElement) (:features :js-ffi)
+                      match res
+                        (:ok doc)
+                          match doc
+                            (:object m)
+                              reset! *store $ assoc @*store :cli-prompt $ Some
+                                CliAuthPrompt :user-code (jstr m |user_code code) :client-label (jstr m |client_label |cercis-cli) :status $ jstr m |status |pending
+                            _ &unit
+                        (:err err)
+                          reset! *store $ assoc @*store :notice $ str "|CLI 授权码查询失败: " (:message err)
+                      on-done!
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
+        'main! $ %{} 'CodeEntry
+          :code $ quote $ defn main! () (render-app!) (bootstrap! render-app!)
+          :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
+        'mount-target $ %{} 'CodeEntry
+          :code $ quote $ defn mount-target ()
             match (query-selector |#app)
               (:some el) el
               (:none) (raise "|Missing #app mount target")
-        'on-op $ %{} 'CodeEntry $ :code
-          quote $ defn on-op (op)
-            fn-type $ Fn ConsoleOp $ ->
-              Fn RespoEvent
-                Fn ConsoleOp (-> Unit) (:features :io :state)
-                -> Unit
-                :features :io :state
-            fn (_e d!)
-              fn-type $ Fn RespoEvent
-                Fn ConsoleOp (-> Unit) (:features :io :state)
-                -> Unit
-                :features :io :state
-              d! op
-        'parse-apps-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-apps-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List AppSummary)
-              -> $ List AppSummary
+          :schema $ quote $ Fn (-> DomElement) (:features :js-ffi)
+        'on-op $ %{} 'CodeEntry
+          :code $ quote $ defn on-op (op)
+            fn (_e d!) (d! op)
+          :schema $ quote $ Fn ConsoleOp
+            -> $ Fn RespoEvent
+              Fn ConsoleOp (-> Unit) (:features :io :state)
+              -> Unit
+              :features :io :state
+        'parse-apps-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-apps-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -725,10 +696,10 @@
                         item $ AppSummary :slug (jstr m |slug |-) :name (jstr m |name |-) :active-rev active-rev :active-url (jstr m |active_url |#) :prod-db (jstr m |prod_db_name |-) :auth-mode (jstr m |auth_mode |none) :protect-api (jstr m |auth_protect_api |optional) :require-verified? $ jbool m |require_verified false
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'parse-errors-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-errors-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List ErrorItem)
-              -> $ List ErrorItem
+          :schema $ quote $ Fn (List JsonValue) Number Number (List AppSummary)
+            -> $ List AppSummary
+        'parse-errors-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-errors-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -738,10 +709,10 @@
                         item $ ErrorItem :app-slug (jstr m |app_slug |-) :rev (jnum m |revision_seq 0) :source (jstr m |source |-) :method (jstr m |method |-) :path (jstr m |path |/) :status (jnum m |status 500) :message (jstr m |message |) :request-id $ jstr m |request_id |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'parse-logs-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-logs-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List LogItem)
-              -> $ List LogItem
+          :schema $ quote $ Fn (List JsonValue) Number Number (List ErrorItem)
+            -> $ List ErrorItem
+        'parse-logs-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-logs-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -751,10 +722,10 @@
                         item $ LogItem :rev (jnum m |revision_seq 0) :method (jstr m |method |GET) :path (jstr m |path |/) :status (jnum m |status 200) :duration-ms (jnum m |duration_ms 0) :stderr $ jstr m |stderr |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'parse-revs-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-revs-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List RevSummary)
-              -> $ List RevSummary
+          :schema $ quote $ Fn (List JsonValue) Number Number (List LogItem)
+            -> $ List LogItem
+        'parse-revs-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-revs-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -764,10 +735,10 @@
                         item $ RevSummary :seq (jnum m |seq 0) :status (jstr m |status |-) :summary (jstr m |summary |) :clone-mode (jstr m |clone_mode |-) :preview-url (jstr m |preview_url |#) :verified? (jbool m |verified false) :verify-summary $ jstr m |verify_summary |
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'parse-snapshots-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-snapshots-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List DbSnapshotItem)
-              -> $ List DbSnapshotItem
+          :schema $ quote $ Fn (List JsonValue) Number Number (List RevSummary)
+            -> $ List RevSummary
+        'parse-snapshots-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-snapshots-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -777,10 +748,10 @@
                         item $ DbSnapshotItem :name (jstr m |name |-) :kind (jstr m |kind |-) :bytes $ jnum m |bytes 0
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'parse-tables-loop $ %{} 'CodeEntry $ :code
-          quote $ defn parse-tables-loop (arr idx total acc)
-            fn-type $ Fn (List JsonValue) Number Number (List DbTableItem)
-              -> $ List DbTableItem
+          :schema $ quote $ Fn (List JsonValue) Number Number (List DbSnapshotItem)
+            -> $ List DbSnapshotItem
+        'parse-tables-loop $ %{} 'CodeEntry
+          :code $ quote $ defn parse-tables-loop (arr idx total acc)
             if (>= idx total) acc $ match (.get arr idx)
               (:none) acc
               (:some elem)
@@ -790,30 +761,26 @@
                         item $ DbTableItem :name (jstr m |name |-) :rows $ jnum m |rows 0
                       recur arr (+ idx 1) total $ .append acc item
                   _ $ recur arr (+ idx 1) total acc
-        'read-event-value $ %{} 'CodeEntry $ :code
-          quote $ defn read-event-value (e)
-            fn-type $ Fn RespoEvent (-> String) (:features :js-ffi)
+          :schema $ quote $ Fn (List JsonValue) Number Number (List DbTableItem)
+            -> $ List DbTableItem
+        'read-event-value $ %{} 'CodeEntry
+          :code $ quote $ defn read-event-value (e)
             let
                 dom-ev $ :event e
               match
                 js-nullish->option $ dom-ev :target
                 (:none) |
                 (:some target) (target :value)
-        'reload! $ %{} 'CodeEntry $ :code
-          quote $ defn reload! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-            clear-cache!
-            render-app!
+          :schema $ quote $ Fn RespoEvent (-> String) (:features :js-ffi)
+        'reload! $ %{} 'CodeEntry
+          :code $ quote $ defn reload! () (clear-cache!) (render-app!)
+          :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
         'render-app! $ %{} 'CodeEntry
           :code $ quote $ defn render-app! ()
-            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
             let
-                refresh! $ fn ()
-                  fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-                  bootstrap! render-app!
+                refresh! $ fn () $ bootstrap! render-app!
               render! (mount-target) (comp-root @*store refresh!)
                 fn (op)
-                  fn-type $ Fn ConsoleOp (-> Unit) (:features :io :js-ffi :state)
                   match op
                     (:submit-auth) (submit-auth! render-app!)
                     (:approve-cli code) (approve-cli-code! code render-app!)
@@ -823,46 +790,36 @@
                       ajax/post-json! (str |/api/v1/apps/ slug |/promote)
                         JsonValue :object $ {} $ |revision_seq (JsonValue :number seq)
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已上线 " slug "| r" (str seq)
-                          bootstrap! $ fn ()
-                            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-                            load-app-detail! slug render-app!
+                          bootstrap! $ fn () $ load-app-detail! slug render-app!
                     (:rollback-app slug)
                       ajax/post-json! (str |/api/v1/apps/ slug |/rollback)
                         JsonValue :object $ {}
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已回滚 " slug
-                          bootstrap! $ fn ()
-                            fn-type $ Fn (-> Unit) (:features :io :js-ffi :state)
-                            load-app-detail! slug render-app!
+                          bootstrap! $ fn () $ load-app-detail! slug render-app!
                     (:delete-rev slug seq)
                       ajax/delete-json!
                         str |/api/v1/apps/ slug |/revisions/ $ str seq
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已删除预览 " slug "| r" (str seq)
                           load-app-detail! slug render-app!
                     (:prune-revs slug)
                       ajax/post-json! (str |/api/v1/apps/ slug |/revisions/prune)
                         JsonValue :object $ {} $ |keep (JsonValue :number 3)
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已清理 " slug "| 旧预览版本（保留最近 3 个）"
                           load-app-detail! slug render-app!
                     (:create-db-snapshot slug)
                       ajax/post-json! (str |/api/v1/apps/ slug |/db/snapshots)
                         JsonValue :object $ {} $ |label (JsonValue :string |console)
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已为 " slug "| 创建 CoW 数据库快照"
                           load-app-detail! slug render-app!
                     (:restore-db-snapshot slug snap)
                       ajax/post-json! (str |/api/v1/apps/ slug |/db/restore)
                         JsonValue :object $ {} $ |snapshot_name (JsonValue :string snap)
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc @*store :notice $ str "|已恢复 " slug "| 数据库快照：" snap
                           load-app-detail! slug render-app!
                     (:toggle-app-auth app)
@@ -873,14 +830,11 @@
                             |auth_protect_api $ JsonValue :string $ if enable? |required |optional
                         ajax/patch-json!
                           str |/api/v1/apps/ $ :slug app
-                          , payload $ fn (_res)
-                            fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
-                            bootstrap! render-app!
+                          , payload $ fn (_res) (bootstrap! render-app!)
                     (:logout)
                       ajax/post-json! |/api/v1/auth/logout
                         JsonValue :object $ {}
                         fn (_res)
-                          fn-type $ Fn (Result JsonValue ajax/AjaxError) (-> Unit) (:features :io :js-ffi :state)
                           reset! *store $ assoc (initial-store) :bootstrapping? false
                           render-app!
                     _ $ let
@@ -895,12 +849,8 @@
                       reset! *store next
                       render-app!
           :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
-        'submit-auth! $ %{} 'CodeEntry $ :code
-          quote $ defn submit-auth! (on-done!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> Unit
-              :features :io :js-ffi :state
+        'submit-auth! $ %{} 'CodeEntry
+          :code $ quote $ defn submit-auth! (on-done!)
             let
                 st @*store
                 reg? $ or (:bootstrap-needed? st) (:register-mode? st)
@@ -923,6 +873,10 @@
                     do
                       reset! *store $ -> @*store (assoc :password-draft |) (assoc :notice |)
                       bootstrap! on-done!
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> Unit
+            :features :io :js-ffi :state
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.main $ :require
           app.schema :refer $ AppSummary CliAuthPrompt ConsoleOp ConsoleStore DbSnapshotItem DbTableItem ErrorItem LogItem RevSummary UserInfo initial-store jbool jnum jstr
@@ -979,37 +933,37 @@
         'UserInfo $ %{} 'CodeEntry
           :code $ quote $ defstruct UserInfo (:username String) (:email String) (:role String)
           :schema $ quote StructDef
-        'initial-store $ %{} 'CodeEntry $ :code
-          quote $ defn initial-store ()
-            fn-type $ Fn $ -> ConsoleStore
+        'initial-store $ %{} 'CodeEntry
+          :code $ quote $ defn initial-store ()
             ConsoleStore :bootstrapping? true :bootstrap-needed? false :register-mode? false :user None :username-draft | :email-draft | :password-draft | :notice | :cli-prompt None :apps ([]) :selected-slug None :revisions ([]) :logs ([]) :errors ([]) :db-tables ([]) :db-snapshots ([]) :app-users-count 0
-        'jbool $ %{} 'CodeEntry $ :code
-          quote $ defn jbool (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String Bool $ -> Bool
+          :schema $ quote $ Fn (-> ConsoleStore)
+        'jbool $ %{} 'CodeEntry
+          :code $ quote $ defn jbool (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:bool b) b
                   _ fallback
               (:none) fallback
-        'jnum $ %{} 'CodeEntry $ :code
-          quote $ defn jnum (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String Number $ -> Number
+          :schema $ quote $ Fn (Map String JsonValue) String Bool (-> Bool)
+        'jnum $ %{} 'CodeEntry
+          :code $ quote $ defn jnum (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:number n) n
                   _ fallback
               (:none) fallback
-        'jstr $ %{} 'CodeEntry $ :code
-          quote $ defn jstr (m key fallback)
-            fn-type $ Fn (Map String JsonValue) String String $ -> String
+          :schema $ quote $ Fn (Map String JsonValue) String Number (-> Number)
+        'jstr $ %{} 'CodeEntry
+          :code $ quote $ defn jstr (m key fallback)
             match (.get m key)
               (:some v)
                 match v
                   (:string s) s
                   _ fallback
               (:none) fallback
+          :schema $ quote $ Fn (Map String JsonValue) String String (-> String)
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.schema
     'app.webmcp $ %{} 'FileEntry
@@ -1017,9 +971,8 @@
         '*live-store $ %{} 'CodeEntry
           :code $ quote $ defref *live-store (app.schema/initial-store)
           :schema $ quote $ Ref ConsoleStore
-        'app->json $ %{} 'CodeEntry $ :code
-          quote $ defn app->json (a)
-            fn-type $ Fn AppSummary $ -> JsonValue
+        'app->json $ %{} 'CodeEntry
+          :code $ quote $ defn app->json (a)
             JsonValue :object $ {}
               |slug $ JsonValue :string $ :slug a
               |name $ JsonValue :string $ :name a
@@ -1029,18 +982,13 @@
               |auth_mode $ JsonValue :string $ :auth-mode a
               |protect_api $ JsonValue :string $ :protect-api a
               |require_verified $ JsonValue :bool $ :require-verified? a
-        'build-tools $ %{} 'CodeEntry $ :code
-          quote $ defn build-tools (on-refresh!)
-            fn-type $ Fn
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> $ List WebMcpTool
+          :schema $ quote $ Fn AppSummary (-> JsonValue)
+        'build-tools $ %{} 'CodeEntry
+          :code $ quote $ defn build-tools (on-refresh!)
             []
               WebMcpTool :name |cercis_get_console_state :description "|Inspect current Cercis user, visible apps, and selected app snapshot revisions (read-only)." :input-schema
                 schema-object "|No arguments required" ({}) ([])
                 , :annotations (read-annotations) :handler $ fn (_args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :state
                   let
                       st @*live-store
                       uname $ match (:user st)
@@ -1052,15 +1000,12 @@
                         |selected_app $ JsonValue :string sel
                         |apps $ JsonValue :array $ .map (:apps st) app->json
                         |revisions $ JsonValue :array $ .map (:revisions st) rev->json
-                    Result :ok $ .to-json doc
+                    the (Result String String)
+                      Result :ok $ .to-json doc
               WebMcpTool :name |cercis_refresh_console :description "|Reload applications, revisions, and runtime logs from the Cercis control plane." :input-schema
                 schema-object "|No arguments required" ({}) ([])
-                , :annotations (read-annotations) :handler $ fn (_args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
-                  on-refresh!
-                  Result :ok "|{\"scheduled\":true}"
+                , :annotations (read-annotations) :handler $ fn (_args) (on-refresh!)
+                  the (Result String String) (Result :ok "|{\"scheduled\":true}")
               WebMcpTool :name |cercis_create_app :description "|Create a new Cercis application with an isolated UnionID production database." :input-schema
                 schema-object "|Create app parameters"
                   {}
@@ -1068,9 +1013,6 @@
                     |name $ schema-string "|Display name"
                   [] |slug
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                       name $ .trim $ jstr args |name slug
@@ -1090,9 +1032,6 @@
                     |comment $ schema-string "|Optional release note or approval comment"
                   [] |slug |revision_seq
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                       seq $ jnum args |revision_seq 0
@@ -1112,9 +1051,6 @@
                   {} $ |slug $ schema-string "|Application slug"
                   [] |slug
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                     if (.empty? slug) (Result :err "|slug is required")
@@ -1130,9 +1066,6 @@
                     |revision_seq $ schema-int "|Preview revision sequence number"
                   [] |slug |revision_seq
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                       seq $ jnum args |revision_seq 0
@@ -1149,9 +1082,6 @@
                   {} $ |user_code $ schema-string "|Verification code displayed by cercis login (e.g. ABCD-1234)"
                   [] |user_code
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       code $ .trim $ jstr args |user_code |
                     if (.empty? code) (Result :err "|user_code is required")
@@ -1167,9 +1097,6 @@
                     |keep $ schema-int "|Number of newest non-active revisions to keep (default 3)"
                   [] |slug
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                       keep $ jnum args |keep 3
@@ -1186,9 +1113,6 @@
                     |label $ schema-string "|Optional short snapshot label"
                   [] |slug
                 , :annotations (mutate-annotations) :handler $ fn (args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :js-ffi :state
                   let
                       slug $ .trim $ jstr args |slug |
                       label $ .trim $ jstr args |label |webmcp
@@ -1201,9 +1125,6 @@
               WebMcpTool :name |cercis_list_db_tables :description "|Inspect currently loaded DB tables, CoW snapshots, and end-user count for the selected application (read-only)." :input-schema
                 schema-object "|No arguments required" ({}) ([])
                 , :annotations (read-annotations) :handler $ fn (_args)
-                  fn-type $ Fn (Map String JsonValue)
-                    -> $ Result String String
-                    :features :io :state
                   let
                       st @*live-store
                       tables-json $ .map (:db-tables st)
@@ -1224,18 +1145,21 @@
                         |app_users_count $ JsonValue :number $ :app-users-count st
                         |tables $ JsonValue :array tables-json
                         |snapshots $ JsonValue :array snaps-json
-                    Result :ok $ .to-json doc
-        'mutate-annotations $ %{} 'CodeEntry $ :code
-          quote $ defn mutate-annotations ()
-            fn-type $ Fn $ -> ToolAnnotations
+                    the (Result String String)
+                      Result :ok $ .to-json doc
+          :schema $ quote $ Fn
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> $ List WebMcpTool
+        'mutate-annotations $ %{} 'CodeEntry
+          :code $ quote $ defn mutate-annotations ()
             assoc (default-annotations) :read-only-hint false
-        'read-annotations $ %{} 'CodeEntry $ :code
-          quote $ defn read-annotations ()
-            fn-type $ Fn $ -> ToolAnnotations
+          :schema $ quote $ Fn (-> ToolAnnotations)
+        'read-annotations $ %{} 'CodeEntry
+          :code $ quote $ defn read-annotations ()
             -> (default-annotations) (assoc :read-only-hint true) (assoc :idempotent-hint true)
-        'rev->json $ %{} 'CodeEntry $ :code
-          quote $ defn rev->json (r)
-            fn-type $ Fn RevSummary $ -> JsonValue
+          :schema $ quote $ Fn (-> ToolAnnotations)
+        'rev->json $ %{} 'CodeEntry
+          :code $ quote $ defn rev->json (r)
             JsonValue :object $ {}
               |seq $ JsonValue :number $ :seq r
               |status $ JsonValue :string $ :status r
@@ -1244,14 +1168,14 @@
               |preview_url $ JsonValue :string $ :preview-url r
               |verified $ JsonValue :bool $ :verified? r
               |verify_summary $ JsonValue :string $ :verify-summary r
-        'use-cercis-webmcp $ %{} 'CodeEntry $ :code
-          quote $ defn use-cercis-webmcp (store on-refresh!)
-            fn-type $ Fn ConsoleStore
-              Fn (-> Unit) (:features :io :js-ffi :state)
-              -> WebMcpHook
-              :features :state
-            reset! *live-store store
+          :schema $ quote $ Fn RevSummary (-> JsonValue)
+        'use-cercis-webmcp $ %{} 'CodeEntry
+          :code $ quote $ defn use-cercis-webmcp (store on-refresh!) (reset! *live-store store)
             use-webmcp-tools |cercis-console $ build-tools on-refresh!
+          :schema $ quote $ Fn ConsoleStore
+            Fn (-> Unit) (:features :io :js-ffi :state)
+            -> WebMcpHook
+            :features :state
       :ns $ %{} 'NsEntry $ :code
         quote $ ns app.webmcp $ :require
           app.schema :refer $ AppSummary ConsoleStore RevSummary jnum jstr
