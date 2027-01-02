@@ -20,7 +20,7 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   UNIONID_VERSION: v0.16.0
-  CALCIT_VERSION: 0.80.8
+  CALCIT_VERSION: 0.85.0
 
 jobs:
   build-and-push:
@@ -48,11 +48,11 @@ jobs:
           curl -fsSL "https://github.com/calcit-lang/calcit/releases/download/${CALCIT_VERSION}/calcit-ubuntu22.04-x86_64-no-wasm" -o /tmp/calcit
           chmod +x /tmp/calcit
           mkdir -p web/.calcit/modules
-          git clone --depth 1 --branch 0.21.3 https://github.com/Respo/respo.calcit.git web/.calcit/modules/respo.calcit
-          git clone --depth 1 --branch 0.17.0 https://github.com/Respo/respo-ui.calcit.git web/.calcit/modules/respo-ui.calcit
-          git clone --depth 1 --branch 0.1.0 https://github.com/Respo/respo-webmcp.calcit.git web/.calcit/modules/respo-webmcp.calcit
-          git clone --depth 1 --branch 0.12.42 https://github.com/Respo/respo-router.calcit.git web/.calcit/modules/respo-router.calcit
-          git clone --depth 1 --branch 0.2.58 https://github.com/calcit-lang/js-ffi.git web/.calcit/modules/js-ffi
+          git clone --depth 1 --branch 0.25.0 https://github.com/Respo/respo.calcit.git web/.calcit/modules/respo.calcit
+          git clone --depth 1 --branch 0.22.0 https://github.com/Respo/respo-ui.calcit.git web/.calcit/modules/respo-ui.calcit
+          git clone --depth 1 --branch 0.2.1 https://github.com/Respo/respo-webmcp.calcit.git web/.calcit/modules/respo-webmcp.calcit
+          git clone --depth 1 --branch 0.13.3 https://github.com/Respo/respo-router.calcit.git web/.calcit/modules/respo-router.calcit
+          git clone --depth 1 --branch 0.2.59 https://github.com/calcit-lang/js-ffi.git web/.calcit/modules/js-ffi
           mkdir -p web/dist/js-out
           (cd web && /tmp/calcit --emit-path dist/js-out calcit.cirru --entry web js)
           cp web/index.html web/main.mjs web/favicon.svg web/favicon.ico web/apple-touch-icon.png web/dist/
