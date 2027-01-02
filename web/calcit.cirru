@@ -140,17 +140,17 @@
                   {} $ :style $ {} (:display |flex) (:flex-direction |column) (:gap |10px) (:margin-top |12px) (:max-width |380px)
                   input $ {} (:placeholder "|用户名 (如 admin)")
                     :value $ :username-draft store
-                    :on-input $ fn (e d!)
+                    :on-input $ the respo.schema/EventHandler $ fn (e d!)
                       d! $ ConsoleOp :set-username $ read-event-value e
                   if reg?
                     input $ {} (:placeholder "|邮箱 (如 admin@example.com)")
                       :value $ :email-draft store
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ ConsoleOp :set-email $ read-event-value e
                     span $ {}
                   input $ {} (:type |password) (:placeholder "|密码 (至少 8 位)")
                     :value $ :password-draft store
-                    :on-input $ fn (e d!)
+                    :on-input $ the respo.schema/EventHandler $ fn (e d!)
                       d! $ ConsoleOp :set-password $ read-event-value e
                   div
                     {} $ :class-name |row

@@ -580,17 +580,17 @@
                     {} $ :style $ {} (:display |flex) (:flex-direction |column) (:gap |10px)
                     input $ {} (:placeholder "|用户名")
                       :value $ :auth-username store
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ UiOp :set-auth-username $ read-event-value e
                     if is-reg
                       input $ {} (:placeholder "|邮箱（可选）")
                         :value $ :auth-email store
-                        :on-input $ fn (e d!)
+                        :on-input $ the respo.schema/EventHandler $ fn (e d!)
                           d! $ UiOp :set-auth-email $ read-event-value e
                       div $ {}
                     input $ {} (:placeholder "|密码（至少 8 位）") (:type |password)
                       :value $ :auth-password store
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ UiOp :set-auth-password $ read-event-value e
                     if (.empty? err-msg)
                       div $ {}
@@ -620,18 +620,18 @@
                     :style $ {} (:background |#eff6ff) (:display |flex) (:flex-direction |column) (:gap |8px)
                   input $ {} (:placeholder "|标题")
                     :value $ :edit-title store
-                    :on-input $ fn (e d!)
+                    :on-input $ the respo.schema/EventHandler $ fn (e d!)
                       d! $ UiOp :set-edit-title $ read-event-value e
                   input $ {} (:placeholder "|正文内容（可选）")
                     :value $ :edit-body store
-                    :on-input $ fn (e d!)
+                    :on-input $ the respo.schema/EventHandler $ fn (e d!)
                       d! $ UiOp :set-edit-body $ read-event-value e
                   div
                     {} $ :class-name |row
                     input $ {} (:placeholder "|标签")
                       :value $ :edit-tag store
                       :style $ {} $ :max-width |140px
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ UiOp :set-edit-tag $ read-event-value e
                     button
                       {} $ :on-click $ on-op (UiOp :save-edit)
@@ -734,18 +734,18 @@
                         {} $ :class-name |row
                         input $ {} (:placeholder "|标题（必填）...")
                           :value $ :draft-title store
-                          :on-input $ fn (e d!)
+                          :on-input $ the respo.schema/EventHandler $ fn (e d!)
                             d! $ UiOp :set-title $ read-event-value e
                         input $ {} (:placeholder "|标签")
                           :value $ :draft-tag store
                           :style $ {} $ :max-width |120px
-                          :on-input $ fn (e d!)
+                          :on-input $ the respo.schema/EventHandler $ fn (e d!)
                             d! $ UiOp :set-tag $ read-event-value e
                       div
                         {} $ :class-name |row
                         input $ {} (:placeholder "|补充正文内容（可选）...")
                           :value $ :draft-body store
-                          :on-input $ fn (e d!)
+                          :on-input $ the respo.schema/EventHandler $ fn (e d!)
                             d! $ UiOp :set-body $ read-event-value e
                         button
                           {} $ :on-click $ on-op (UiOp :create-note)
@@ -754,7 +754,7 @@
                       {} $ :class-name |row
                       input $ {} (:placeholder "|搜索标题、正文或标签...")
                         :value $ :filter-query store
-                        :on-input $ fn (e d!)
+                        :on-input $ the respo.schema/EventHandler $ fn (e d!)
                           d! $ UiOp :set-filter-query $ read-event-value e
                       button
                         {}

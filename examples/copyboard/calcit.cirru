@@ -524,17 +524,17 @@
                     {} $ :style $ {} (:display |flex) (:flex-direction |column) (:gap |10px)
                     input $ {} (:placeholder "|用户名")
                       :value $ :auth-username store
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ UiOp :set-auth-username $ read-event-value e
                     if is-reg
                       input $ {} (:placeholder "|邮箱（可选）")
                         :value $ :auth-email store
-                        :on-input $ fn (e d!)
+                        :on-input $ the respo.schema/EventHandler $ fn (e d!)
                           d! $ UiOp :set-auth-email $ read-event-value e
                       div $ {}
                     input $ {} (:placeholder "|密码（至少 8 位）") (:type |password)
                       :value $ :auth-password store
-                      :on-input $ fn (e d!)
+                      :on-input $ the respo.schema/EventHandler $ fn (e d!)
                         d! $ UiOp :set-auth-password $ read-event-value e
                     if (.empty? err-msg)
                       div $ {}
@@ -605,7 +605,7 @@
                       {} $ :class-name |card
                       textarea $ {} (:placeholder "|粘贴或输入文本内容...（也可以直接 Ctrl/Cmd+V 粘贴截图或文件自动上传到对象存储）")
                         :value $ :draft-text store
-                        :on-input $ fn (e d!)
+                        :on-input $ the respo.schema/EventHandler $ fn (e d!)
                           d! $ UiOp :set-draft $ read-event-value e
                       div
                         {} (:class-name |between)
@@ -627,7 +627,7 @@
                       input $ {} (:placeholder "|搜索剪贴板内容或文件名...")
                         :value $ :filter-query store
                         :style $ {} (:flex |1) (:min-width |200px)
-                        :on-input $ fn (e d!)
+                        :on-input $ the respo.schema/EventHandler $ fn (e d!)
                           d! $ UiOp :set-filter-query $ read-event-value e
                       comp-tab-btn cur-tab |all "|全部"
                       comp-tab-btn cur-tab |text "|文本"
