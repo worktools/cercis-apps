@@ -309,33 +309,32 @@
                 owner $ read-req-header (:headers req) 0
                   .len $ :headers req
                   , |x-cercis-user-name
-              Result :ok $ cond
-                  = path |/api/health
-                  json-response 200 $ JsonValue :object $ {}
+              Result :ok $ match path
+                |/api/health $ json-response 200 $ JsonValue :object
+                  {}
                     |ok $ JsonValue :bool true
                     |app $ JsonValue :string |copyboard
                     |env $ JsonValue :string env-name
                     |revision $ JsonValue :string rev-name
-                (= path |/api/snippets)
-                  match (:method req)
-                    (:get)
-                      match (list-snippets backend owner)
-                        (:err msg)
-                          json-response 500 $ JsonValue :object $ {}
-                            |ok $ JsonValue :bool false
-                            |error $ JsonValue :string msg
-                        (:ok items)
-                          json-response 200 $ JsonValue :object $ {}
-                            |ok $ JsonValue :bool true
-                            |revision $ JsonValue :string rev-name
-                            |env $ JsonValue :string env-name
-                            |snippets $ JsonValue :array $ .map items snippet->json
-                    (:post) (handle-post-snippet backend req owner)
-                    _ $ json-response 405 $ JsonValue :object
-                      {}
-                        |ok $ JsonValue :bool false
-                        |error $ JsonValue :string "|method not allowed"
-                true $ match (parse-snippet-id-path path)
+                |/api/snippets $ match (:method req)
+                  (:get)
+                    match (list-snippets backend owner)
+                      (:err msg)
+                        json-response 500 $ JsonValue :object $ {}
+                          |ok $ JsonValue :bool false
+                          |error $ JsonValue :string msg
+                      (:ok items)
+                        json-response 200 $ JsonValue :object $ {}
+                          |ok $ JsonValue :bool true
+                          |revision $ JsonValue :string rev-name
+                          |env $ JsonValue :string env-name
+                          |snippets $ JsonValue :array $ .map items snippet->json
+                  (:post) (handle-post-snippet backend req owner)
+                  _ $ json-response 405 $ JsonValue :object
+                    {}
+                      |ok $ JsonValue :bool false
+                      |error $ JsonValue :string "|method not allowed"
+                _ $ match (parse-snippet-id-path path)
                   (:some sid)
                     match (:method req)
                       (:patch) (handle-patch-snippet backend req sid owner)
@@ -806,15 +805,12 @@
         'matches-filter? $ %{} 'CodeEntry
           :code $ quote $ defn matches-filter? (item query tab)
             let
-                tab-ok $ cond
-                    = tab |text
-                    = (:kind item) |text
-                  (= tab |image)
-                    = (:kind item) |image
-                  (= tab |file)
-                    = (:kind item) |file
-                  (= tab |pinned) (:pinned item)
-                  true true
+                tab-ok $ match tab
+                  |text $ = (:kind item) |text
+                  |image $ = (:kind item) |image
+                  |file $ = (:kind item) |file
+                  |pinned $ :pinned item
+                  _ true
                 q $ .trim query
                 q-ok $ if (.empty? q) true $ or
                   .includes? (:content item) q
